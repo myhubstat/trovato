@@ -3637,14 +3637,48 @@ In light mode the palette keeps stock's white cards and header over the
 slate page; the derivation would step them darker. The sign in band
 reverses the same pair as the footer. Links in running text are
 underlined, so colour is not their only signal, and a submit button's
-label reads `--on-primary` in both modes. What moved, each for a rule:
-the link colour from `#6366f1` to about `#4f46e5` (4.5:1 on every
-surface), the meta and muted greys darker (4.5:1 for text), the borders
-darker (3:1 for a control's edge), and the indigo gradients, the
-background mesh and the footer gradient flat or gone, since a gradient's
-lighter end is a colour no rule checks. The contact sheet is
+label reads `--on-primary` in both modes. Stock's defaults keep the light
+scheme, since stock had no dark mode; an owner or a reader may choose dark,
+and the reader's scheme control now shows under stock's footer as it does
+under any theme with a palette.
+
+What moved with no own colours, light mode, each value as the browser
+draws it, with the alias table (`COMPONENT_ALIASES` in `compile.rs`) entry
+it now reads and the rule that sets it:
+
+| Stock name | Before | After | Reads | Rule |
+|---|---|---|---|---|
+| `--primary`, `-dark`, `-darker` | `#6366f1`, `#4f46e5`, `#4338ca` | `#514fd8` | `--accent` | 4.5:1 on every surface |
+| `--primary-light` | `#e0e7ff` | `#e1e6fc` | accent 15% into surface | focus ring tint |
+| `--primary-50` (nav hover fill) | `#eef2ff` | `#f8fafc` | `--page` | accent text keeps 4.5:1 on its fill |
+| `--gray-100` | `#f1f5f9` | `#ffffff` | `--surface` | surface step |
+| `--gray-200`, `--gray-300` (borders) | `#e2e8f0`, `#cbd5e1` | `#8c929d` | `--border` | 3:1 for an edge |
+| `--gray-400` | `#94a3b8` | `#424a5b` | `--text-faint` | 4.5:1 for text |
+| `--gray-500`, `--gray-600` | `#64748b`, `#475569` | `#363e4f` | `--text-muted` | 4.5:1 for text |
+| `--gray-700`, `--gray-800` (body) | `#334155`, `#1e293b` | `#0f172a` | `--text` | 7:1 for body text |
+| `--success`, `--warning`, `--danger` | `#10b981`, `#f59e0b`, `#ef4444` | `#06320c`, `#734c00`, `#a12628` | `--ok`, `--warn`, `--error` | 4.5:1 for state text |
+| amber `--accent`, `-dark`, `-light` | `#f59e0b`, `#d97706`, `#fef3c7` | `#514fd8`, `#734c00`, `#f1ece6` | accent, warn, warn notice | as above |
+| `--teal-dark`, `--teal-light` | `#0d9488`, `#ccfbf1` | `#06320c`, `#e4e9e4` | ok, ok notice | as above |
+| `--rose`, `--rose-light` | `#f43f5e`, `#ffe4e6` | `#a12628`, `#f8eae8` | error, error notice | as above |
+
+Unchanged: `--gray-50` (`#f8fafc`, the page), `--gray-900` (`#0f172a`, the
+text), white cards and header.
+
+Gradients, each now one token: the brand name, current link and primary
+button (`#6366f1` to `#a78bfa`) take the accent; the hero and dark home
+panel (`#0f172a` to `#312e81`) take `--text`; the home cards take accent,
+warn, ok and error; the messages take their notice fill. The footer
+(`#0f172a` to `#020617`) takes `--text`: no token lies beyond the text
+colour, and `color-mix()` only blends between two. The body mesh
+(`rgba(99,102,241,.08)` and two fainter washes over the page) is gone: it
+tints the ground under every body text by an amount no palette rule
+checks, which at the 4.5:1 floor for muted text an owner's colours may
+reach, and a background image leaves axe unable to decide any text on it.
+Text on the hero and home panels that was white at 50 to 80% opacity is
+the solid page colour. The contact sheet is
 `docs/images/bg87c/stock.png`: main, then the branch with no own colours,
-then the four owner sets, light and dark at 1440 and 390.
+then the four owner sets (with the device's scheme), light and dark at
+1440 and 390.
 
 A theme based directly on stock supplies its own palette list because
 it replaces the stock stylesheet. Its children still inherit that list.
