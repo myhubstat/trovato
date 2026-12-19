@@ -877,8 +877,10 @@ derived accent exactly as on a theme palette (the customise screen stores
 stored is the input; the palette is derived wherever it is needed
 (`theme/derive.rs`, pure functions), like the adjusted accent.
 
-Stock accepts the same three colours as Foglio. A theme's
-`[defaults]` cannot set `custom_palette`. A theme offers palettes
+Stock accepts the same three colours as Foglio. A theme based directly on
+stock that declares no palettes refuses them, as it refuses `palette`: its
+own CSS draws fixed colours that no palette's tokens are checked against.
+A theme's `[defaults]` cannot set `custom_palette`. A theme offers palettes
 by name, and own colours are the owner's.
 
 **Derivation.** In OKLCH, from the light page `P`, text `T` and accent `A`:
