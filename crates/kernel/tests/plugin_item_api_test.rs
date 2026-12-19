@@ -289,12 +289,15 @@ async fn anonymous_get_item_cannot_read_an_unpublished_item() {
 #[tokio::test]
 async fn anonymous_query_items_omits_an_unpublished_item() {
     let pool = probe_pool().await;
-    ensure_type(&pool, "page").await;
+    // A type of its own: the listing is newest first and cut at 100, so among the
+    // pages every earlier run left on the database the probe item is not on it.
+    let ty = format!("pia_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    ensure_type(&pool, &ty).await;
     let author = some_user(&pool).await;
-    let id = seed_item(&pool, "page", author, 0, json!({})).await;
+    let id = seed_item(&pool, &ty, author, 0, json!({})).await;
     let items = items_for(&pool);
 
-    let query = json!({"type": "page", "status": 0, "limit": 100}).to_string();
+    let query = json!({"type": ty, "status": 0, "limit": 100}).to_string();
     let answer = run(
         &pool,
         UserContext::anonymous(),
@@ -320,6 +323,11 @@ async fn anonymous_query_items_omits_an_unpublished_item() {
 
     sqlx::query("DELETE FROM item WHERE id = $1")
         .bind(id)
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM item_type WHERE type = $1")
+        .bind(&ty)
         .execute(&pool)
         .await
         .ok();
@@ -545,7 +553,7 @@ async fn a_background_call_without_the_capability_is_refused() {
     ] {
         let answer = run(
             &pool,
-            UserContext::background(),
+            common::system_context(&pool).await,
             &items,
             func,
             &payload,
@@ -582,7 +590,7 @@ async fn a_background_call_with_the_capability_acts_with_kernel_authority() {
 
     let answer = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &items,
         "get-item",
         &id.to_string(),
@@ -599,7 +607,7 @@ async fn a_background_call_with_the_capability_acts_with_kernel_authority() {
 
     let saved = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &items,
         "save-item",
         &json!({"id": id.to_string(), "status": 1}).to_string(),
@@ -723,7 +731,7 @@ async fn an_unbound_item_service_is_its_own_refusal() {
     let services =
         RequestServices::for_background(pool.clone(), None, None, reqwest::Client::new());
     let state = PluginState::with_db_policy(
-        RequestState::new(UserContext::background(), services),
+        RequestState::new(common::system_context(&pool).await, services),
         "item_probe".to_string(),
         Arc::new(DbPolicy::default()),
         ResourceLimits::default(),
@@ -1127,7 +1135,7 @@ async fn a_background_write_with_the_capability_fires_the_taps() {
     let payload = json!({"id": id.to_string(), "title": title, "status": 1}).to_string();
     let answer = run(
         &pool,
-        UserContext::background(),
+        common::system_context(&pool).await,
         &w.items,
         "save-item",
         &payload,
@@ -1384,7 +1392,9 @@ async fn a_revert_fires_presave_and_reindexes() {
     assert_eq!(reverted.title, first);
 
     let taps = taps_titled(&pool, &first).await;
-    forget(&pool, created.id, "b87b revert").await;
+    // The titles are this run's own: a shared prefix would delete the other copy's log.
+    forget(&pool, created.id, &first).await;
+    forget(&pool, created.id, &second).await;
     assert_eq!(
         taps,
         vec!["presave", "update", "update_index"],

@@ -156,16 +156,20 @@ changed or were wrong are marked **changed**.
   `paths` is set, `paths_exclude` is never read (the `paths` branch returns).
   There is no language condition.
 - **Changed**: tiles carry a `stage_id`, but every page renders
-  `render_region(region, LIVE_STAGE_ID, ...)` (`routes/helpers.rs`), so a
+  `render_regions(&regions, LIVE_STAGE_ID, ...)` (`routes/helpers.rs`), so a
   tile saved in a stage is never shown in that stage's preview.
-- Cost: `Tile::list_by_region` runs once per region, four statements on every
-  page, warm or cold (`select:tile:cc3dd263`, `count = 4`, in
-  `crates/kernel/tests/fixtures/performance_counts.toml`); tiles are not
-  cached.
+- **Changed (BG101)**: one statement, `Tile::list_active`, loads every active
+  tile of the stage and the page groups them by region, so the cost is one
+  statement on every page, warm or cold (`crates/kernel/tests/fixtures/performance_counts/`);
+  tiles are not cached. It was `Tile::list_by_region`, once per region.
 - The brief says tiles are "placed into slots". In Trovato a slot is a
   provider slot ([slots.md](slots.md)); tiles are placed into a theme's
-  **regions** (header, navigation, sidebar, footer). This document says
-  region.
+  **regions**, which the theme declares: the standard set of twelve
+  (`top_bar`, `header`, `navigation`, `hero`, `breadcrumb`, `content_top`,
+  `content_bottom`, `sidebar`, `sidebar_second`, `footer_top`, `footer`,
+  `footer_bottom`) plus any a theme adds ([themes.md](themes.md#regions)).
+  This document says region, and never lists regions itself: the list is the
+  active theme's.
 
 ### Menu links
 
@@ -688,7 +692,7 @@ per region.
       machine_name VARCHAR(64) NOT NULL,
       tile_id      UUID NOT NULL REFERENCES item(id) ON DELETE CASCADE,
       theme        VARCHAR(64) NOT NULL,   -- '' for every theme
-      region       VARCHAR(64) NOT NULL,
+      region       VARCHAR(64) NOT NULL,   -- a region machine name the theme declares; kept, not checked, so a placement outlives a theme switch
       weight       INTEGER NOT NULL DEFAULT 0,
       status       SMALLINT NOT NULL DEFAULT 1,
       conditions   JSONB NOT NULL DEFAULT '{}',  -- a TileConditions, validated on save
@@ -755,9 +759,9 @@ per region.
 - Per request, in memory: judge each region's set against the three paths,
   then the audience, roles, item type and language conditions, then the tile
   item's access for the viewer (the tile Kind rule, below), then render.
-- Statement count: today four tile statements on every page that renders
+- Statement count: before BG101 four tile statements on every page that renders
   regions, warm and cold (the front, item, category and search pages of
-  `performance_counts.toml`; feeds render none); after BG15r, **0 warm and 2
+  `performance_counts/`; feeds render none); after BG15r, **0 warm and 2
   cold** (3 cold in another language), independent of the number of
   placements. The same pages gain one cache lookup each (`cache_gets` + 1, and
   `cache_misses` + 1 cold), which the fixture records. Because
@@ -870,7 +874,7 @@ needs it.
   targets and paths, which is skipped when no link has one, as today; and, for
   a language other than the default, one for the translations, reading the
   link items' own translations and the targets' translated titles in one
-  statement. **Today**: `performance_counts.toml` records one cold menu
+  statement. **Today**: `performance_counts/` records one cold menu
   statement (`select:menu_link:17337ab4`) because its seed has no links, two
   with links, three in another language. **After**: the same, one, two and
   three. Warm pages run **0** menu statements, as today. Per viewer filtering
@@ -1147,7 +1151,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 No statement uses `OFFSET`. Counts shown to editors come from `item_aggregate`
 or are not shown.
 
-Page statement budgets (from `performance_counts.toml`, recorded by each
+Page statement budgets (from `performance_counts/`, recorded by each
 part):
 
 | Page part | Today | After | Recorded by |
@@ -1582,7 +1586,7 @@ store), BG11u (stages for non content kinds).
 17. **Three paths, compiled globs and the tile cache (BG15r).**
     Scope: pages pass the alias, system path and unprefixed path; the full
     glob grammar; one `RegexSet` per region; the tile cache with
-    `CacheKind::Tiles`; `performance_counts.toml` updated (statements and
+    `CacheKind::Tiles`; `performance_counts/` updated (statements and
     cache counters); `tile_render_count_test.rs`.
     Migration: none.
     Tests first: `crates/kernel/tests/tile_conditions_test.rs`: a rule

@@ -795,8 +795,95 @@ use `tap_form_validate` for that.
 | `tap_queue_info` | None | `[{name, concurrency, shared_with?}]` | Declare owned queues, worker concurrency and the plugins that may `queue_push_to` a queue ([queue docs](plugin-queue.md#sharing-a-queue-with-other-plugins)) |
 | `tap_queue_worker` | Job payload, or `{sender, queue, payload}` for a job another plugin pushed | Any plain return succeeds. Result workers may return a retryable or permanent error | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
 | `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>` | Edge cache purge (B303): the tags that changed, or `all: true` for everything. A notification: only enqueue delivery (`queue_push`/`queue_enqueue`) and let `tap_queue_worker` do the actual purge, so the plugin queue's retry and backoff cover a CDN that is briefly unreachable. See [docs/deployment/cdn.md](deployment/cdn.md). |
-| `tap_install` | None | `Result<(), String>` | First-time setup |
-| `tap_enable`, `tap_disable` | | | Declared in the WIT, not called by the kernel yet |
+| `tap_install` | None | `Result<(), String>` | First-time setup: once, on the first enable, after the plugin's migrations and before `tap_enable` |
+
+#### Plugin Lifecycle
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_enable` | None | `Result<(), String>` | After the plugin's status becomes enabled (after `tap_install` on a first enable), once on each site it then runs on. An `Err(reason)` leaves the plugin disabled and the reason is shown |
+| `tap_disable` | None | `Result<(), String>` | Before the status becomes disabled, on the same sites. An `Err` is logged and shown; the plugin is disabled anyway |
+| `tap_uninstall` | None | `Result<(), String>` | Once, for a plugin disabled everywhere, before the kernel drops the tables its applied migrations created and forgets those migrations. An `Err` is logged and shown; the uninstall completes. The plugin stays installed and disabled, and its next enable sets it up afresh (migrations, `tap_install`, `tap_enable`) |
+
+These are called by the plugin admin (`/admin/plugins`, whose Uninstall
+button shows on a disabled plugin that has been set up),
+`trovato plugin install|enable|disable|uninstall|policy`, `trovato site
+plugin enable|disable`, the network admin's site and policy screens, a site's
+own plugin screen, a config import that switches a plugin, and a server's
+first enable of a plugin enabled by default. One action on a plugin runs at
+a time, across servers. Two cases change the status without calling the
+plugin, and say so: an installed plugin whose files the process cannot see,
+and a `trovato plugin disable` run where the plugins cannot be loaded (so a
+plugin that breaks loading can still be turned off).
+
+Uninstall drops only the tables the plugin's applied migrations created that
+no kernel migration and no other plugin's migrations create, without
+`CASCADE`; it is refused before anything runs when those tables cannot be
+known (the plugin's files are gone, or a migration file is missing from its
+manifest or cannot be read). Use these taps to set up what the plugin needs
+when it is turned on, to stop timers and release what it holds when it is
+turned off, and to remove its settings when it is uninstalled (its tables the
+kernel drops itself). None is given a user.
+
+```rust
+use trovato_sdk::prelude::*;
+use trovato_sdk::plugin_tap_result;
+
+#[plugin_tap_result]
+pub fn tap_enable() -> Result<(), String> {
+    trovato_sdk::host::variables_set("enabled_at", "now")
+        .map_err(|code| format!("could not record the enable ({code})"))
+}
+
+#[plugin_tap_result]
+pub fn tap_disable() -> Result<(), String> {
+    trovato_sdk::host::timer_cancel("poll").map(|_| ()).map_err(|code| format!("{code}"))
+}
+```
+
+Return an `Err` through `#[plugin_tap_result]`: its reason is what the
+operator sees. A running server keeps the plugins it loaded when it started,
+so the enable or disable reaches every server when it restarts; the taps run
+at the moment of the change, on the plugin compiled for the call.
+
+In `host` mode a network wide enable or disable calls the tap on the network
+host when the plugin runs there and on each site it runs on, each in that
+site's scope (its variables, its tables' rows); an enable or disable on one
+site calls it on that site alone.
+
+#### Categories
+
+| Tap | Input | Output | Description |
+|-----|-------|--------|-------------|
+| `tap_categories_term_insert` | `TermEventData` | `Result<(), String>` | After a category tag was created and the write committed |
+| `tap_categories_term_update` | `TermEventData` | `Result<(), String>` | After a tag's fields or parents changed and the write committed, once per change |
+| `tap_categories_term_delete` | the tag's id, a JSON string | `Result<(), String>` | After a tag was deleted and the write committed |
+
+`TermEventData` is the tag as stored once the write committed, read with its
+parents in one statement: `id`, `category`, `label`, `description`, `slug`,
+`parent_ids`, `weight` and `tenant` (the site whose tag it is). The taps are
+notifications: an `Err` is logged and the write stands, and a write that
+rolled back calls nothing. Every writer of tags calls them: the categories
+admin, `/api/v1/tag`, config import, the workflow stages (tags of the
+`stages` category) and `trovato generate`. Deleting a category announces a
+delete of each tag it held, and deleting a parent tag an update of each child
+it leaves. A plugin keeping a derived index of tags keeps it current from
+these.
+
+```rust
+use trovato_sdk::plugin_tap_result;
+use trovato_sdk::types::TermEventData;
+
+#[plugin_tap_result]
+pub fn tap_categories_term_update(term: TermEventData) -> Result<(), String> {
+    reindex(&term.id, &term.label, &term.parent_ids)
+}
+
+#[plugin_tap_result]
+pub fn tap_categories_term_delete(term_id: String) -> Result<(), String> {
+    forget(&term_id)
+}
+```
 
 ---
 
@@ -1906,6 +1993,8 @@ fn tap_menu() -> Vec<MenuDefinition> {
     ]
 }
 ```
+
+A path with a parameter (`:slug`, `*path` or `{slug}`) is a route only and never shows in navigation; only `{uid}`, filled with the viewer's id, becomes a link.
 
 ### Defining Permissions
 
@@ -3179,6 +3268,7 @@ stylesheets = ["promo-cards.css"]    # optional; paths under the plugin's static
 classes = ["promo-cards--two", "promo-cards--three"]  # every class a select may add
 # zones = ["main"]             # optional: named areas other components drop into
 # in_editor = false            # optional: validate and render it, but do not offer it
+# page_heading = true          # optional: may be the page's one level 1 heading (the standard Hero is)
 
 [[fields]]
 name = "heading"
@@ -3195,6 +3285,14 @@ starts with; it is not applied at render time), `hidden` (kept and validated,
 not shown in the editor) and `deprecated` (a sentence saying what replaced it;
 implies the field is on its way out).
 
+A `url` or `image` field may also set `decorative = true`: what it shows is
+decoration (the standard Quote's avatar sits beside the speaker's name), so it
+needs no alt text and the template should draw it with `alt=""`. An `image`
+field declared decorative is never refused for missing alt text, in a list
+entry as at the top level. A `url` prop the template draws as an image and
+that is not declared decorative still needs an `imageAlt`, `image_alt` or
+`alt` prop beside it, or `isDecorative`, as before.
+
 ### Field types
 
 Every rule below is checked on the server when the page is saved. A page that
@@ -3207,7 +3305,7 @@ shows it above the editor, and the JSON API returns it in a 422.
 | `text` | string | `max_length`, `min_length`, `multiline` (a textarea in the editor) | length in characters | the string, autoescaped by Tera |
 | `rich_text` | Markdown string | `max_length`, `min_heading` (default 2) | length of the Markdown | the string, and `<name>_html`: the kernel's sanitized rendering, headings shifted to start at `min_heading` |
 | `number` | number | `min`, `max`, `integer` | range, whole number | the number |
-| `heading_level` | 2 to 6 | none | 2 to 6 (the page title is the level 1 heading) | the number |
+| `heading_level` | 2 to 6 (1 too, on a `page_heading` component) | none | 2 to 6; level 1 only on a component that declares `page_heading = true`, and only one such heading per page | the number |
 | `url` | string | none | relative, or `http`, `https`, `mailto`, `tel`; no whitespace | the URL, or nothing if unsafe |
 | `image` | `{ src, alt, decorative }` | `alt_max_length` (default 250) | `src` is a safe URL; `alt` is required unless `decorative` is true (WCAG 1.1.1) | `{ src, alt, decorative }`, with `alt` empty when decorative |
 | `link` | `{ url, label, new_tab }` | `label_max_length` (default 120) | `url` is safe; a link has a label a screen reader can announce | `{ url, label, new_tab }` |
@@ -3270,11 +3368,40 @@ The template's context holds:
 Everything a template outputs goes through the page builder's HTML sanitizer.
 It has **no `style` attribute**: a component expresses a colour, a spacing or a
 layout as a declared class, never as inline CSS from a prop. `class`,
-`aria-label`, `role` and `lang` survive on any element, along with ammonia's
+`aria-label`, `role` and `lang` survive on any element, the ARIA state attributes (`aria-expanded`, `aria-controls`, `aria-labelledby`,
+`aria-describedby` and the rest of the display layer's list), and every `id`, along with ammonia's
 default structural tags and attributes (`href`, `src`, `alt` and the like) and
 `section`, `article`, `aside`, `nav`, `figure`, `details` and `summary`;
 scripts, event handlers and `javascript:` URLs do not. `target="_blank"` is
 the one `target` kept, and such a link gets `rel="noopener noreferrer"`.
+
+#### Ids and anchors
+
+Every `id` a template writes is kept with the prefix `pb-` added (`id="intro"`
+leaves as `id="pb-intro"`, and a value that already starts with `pb-` is left
+as it is), and so a component cannot avoid it. The values of `aria-controls`,
+`aria-labelledby` and `aria-describedby`, and an in page `href="#intro"`, get
+the same prefix in the same output, so a reference still points at its target:
+write the id you mean, and let the kernel prefix both ends. Two components on
+one page keep distinct ids by their own naming. The template's context holds
+`component_uid`, a number that is different for every component drawn on the
+page, for a template to put in the ids it builds (the Accordion's are
+`accordion-<component_uid>-item-<n>`); a template that writes a fixed id
+should expect it to clash when the component is used twice.
+
+To link to an anchor from outside the page, use the prefixed id:
+`/about#pb-pricing` for `id="pricing"`. A link that was written before the
+prefix existed, `/about#pricing`, no longer lands on the anchor.
+
+#### The page heading
+
+The item page prints the item's title as the page's one `<h1>`. A page whose
+Hero is the real heading says so: a component declared `page_heading = true`
+(the standard Hero) may be set to `headingLevel` 1, and then the item page
+leaves out its own title heading, so the page has exactly one. At most one
+component per page may be level 1; saving a second is refused with a field
+error on its `headingLevel`, and a stored page that holds two draws only the
+first. Every other component keeps 2 to 6.
 
 ```html+jinja
 {#- templates/pb/promo-cards.html -#}
@@ -3560,7 +3687,7 @@ The kernel automatically loads plugins on startup:
 
 ### Enabling/Disabling
 
-Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded.
+Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
 
 ---
 

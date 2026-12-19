@@ -498,6 +498,13 @@ pub struct RuntimeConfig {
     /// [`crate::background_fair::DEFAULT_SITE_CAP`].
     pub queue_site_cap: Option<usize>,
 
+    /// Each site's share of the redirect and alias caches, a percentage from
+    /// 1 to 100 (`TROVATO_RATE_LIMIT_SITE_CACHE_SHARE`, `host` mode only,
+    /// BG66c). Set, it wins over the `rate_limit.site_cache_share` setting;
+    /// unset, the setting decides, else
+    /// [`crate::cache::site_share::DEFAULT_SHARE_PERCENT`].
+    pub site_cache_share: Option<u8>,
+
     /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
     /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
     /// `crate::middleware::edge_cache`.
@@ -630,6 +637,10 @@ pub struct Config {
     /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
     /// Every slot on its built in provider unless the operator says otherwise.
     pub slots: crate::slots::SlotChoices,
+    /// What the `file.scan` slot does with a scanner error and an oversize
+    /// file, and the most bytes a scanner is handed (`FILE_SCAN_ON_ERROR`,
+    /// `FILE_SCAN_OVERSIZE`, `FILE_SCAN_MAX_BYTES`; strict by default).
+    pub file_scan: crate::services::file_scan::FileScanConfig,
 
     /// Days a found geocoding answer is cached (`GEOCODE_CACHE_DAYS`, default 30;
     /// at least 1). A `not_found` answer is cached for one day regardless.
@@ -1195,6 +1206,10 @@ impl Config {
         let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+        // A value that is not one of the words, or a byte limit the plugins
+        // cannot carry, is a hard error naming the setting and the most it may be.
+        let file_scan = crate::services::file_scan::FileScanConfig::from_settings(|k| get(k))?;
+
         let geocode_cache_days = parse_or(get, "GEOCODE_CACHE_DAYS", 30u32).clamp(1, 3650);
 
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
@@ -1388,6 +1403,19 @@ impl Config {
                 .map(|raw| raw.trim().parse::<usize>())
                 .transpose()
                 .context("QUEUE_SITE_CONCURRENCY_CAP must be a positive integer")?,
+            site_cache_share: match get(crate::cache::site_share::SHARE_ENV)
+                .filter(|raw| !raw.trim().is_empty())
+            {
+                None => None,
+                Some(raw) => Some(crate::cache::site_share::parse_percent(&raw).with_context(
+                    || {
+                        format!(
+                            "{} must be a percentage from 1 to 100",
+                            crate::cache::site_share::SHARE_ENV
+                        )
+                    },
+                )?),
+            },
             edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
             upload_max_file_size: upload_ceiling_from(get)?,
             page_cache: crate::cache::page::PageCacheConfig::from_lookup(get)?,
@@ -1416,6 +1444,7 @@ impl Config {
             smtp_encryption,
             smtp_from_email,
             slots,
+            file_scan,
             geocode_cache_days,
             site_url,
             site_url_aliases,

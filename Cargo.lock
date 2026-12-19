@@ -6409,6 +6409,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_file_scan"
+version = "0.107.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_file_scan_hash"
+version = "0.107.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_form_taps"
 version = "0.107.0"
 dependencies = [
@@ -6476,6 +6496,15 @@ dependencies = [
 
 [[package]]
 name = "test_item_writer"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
+name = "test_lifecycle_taps"
 version = "0.107.0"
 dependencies = [
  "serde",
@@ -7187,13 +7216,18 @@ dependencies = [
 name = "trovato-ci-tools"
 version = "0.107.0"
 dependencies = [
+ "rand 0.8.8",
  "regex",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
 name = "trovato-doc-convert"
 version = "0.107.0"
 dependencies = [
+ "flate2",
  "html5ever",
  "lopdf",
  "png",

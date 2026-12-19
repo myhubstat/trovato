@@ -66,9 +66,10 @@ fn config_storage_save_and_load_item_type() {
         let app = shared_app().await;
 
         // Create a unique type name for this test (max 32 chars)
-        let type_name = format!("ttype{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let type_name = format!("ttype{}", &Uuid::now_v7().simple().to_string()[24..]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Test Content Type".to_string(),
             description: Some("A test content type".to_string()),
@@ -112,9 +113,10 @@ fn config_storage_delete_item_type() {
         let app = shared_app().await;
 
         // Create a unique type name (max 32 chars)
-        let type_name = format!("dtest{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let type_name = format!("dtest{}", &Uuid::now_v7().simple().to_string()[24..]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Delete Test".to_string(),
             description: None,
@@ -164,7 +166,7 @@ fn config_storage_category_crud() {
         let app = shared_app().await;
 
         // Create a unique category ID (max 32 chars)
-        let category_id = format!("cat{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let category_id = format!("cat{}", &Uuid::now_v7().simple().to_string()[24..]);
 
         let category = Category {
             id: category_id.clone(),
@@ -234,7 +236,7 @@ fn config_storage_tag_crud() {
         let app = shared_app().await;
 
         // First create a category for the tag
-        let category_id = format!("tcat{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let category_id = format!("tcat{}", &Uuid::now_v7().simple().to_string()[24..]);
 
         let category = Category {
             id: category_id.clone(),
@@ -353,7 +355,7 @@ fn config_storage_variable_crud() {
         let app = shared_app().await;
 
         // Create a unique key
-        let key = format!("tvar_{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let key = format!("tvar_{}", &Uuid::now_v7().simple().to_string()[24..]);
         let value = serde_json::json!({"foo": "bar", "count": 42});
 
         // Save
@@ -525,9 +527,10 @@ fn config_storage_does_not_write_to_revision_tables() {
         let app = shared_app().await;
 
         // Create a unique type name
-        let type_name = format!("rev{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let type_name = format!("rev{}", &Uuid::now_v7().simple().to_string()[24..]);
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "Revision Test Type".to_string(),
             description: None,
@@ -588,13 +591,14 @@ fn config_storage_list_with_filter() {
         let app = shared_app().await;
 
         // Create test item types with a specific plugin (keep names short)
-        let short_id = &Uuid::now_v7().simple().to_string()[..6];
+        let short_id = &Uuid::now_v7().simple().to_string()[26..];
         let plugin_name = format!("filt{short_id}");
         let type1 = format!("ft1{short_id}");
         let type2 = format!("ft2{short_id}");
 
         for type_name in [&type1, &type2] {
             let item_type = ItemType {
+                kind: "content".to_string(),
                 type_name: type_name.clone(),
                 label: format!("{type_name} Label"),
                 description: None,
@@ -648,7 +652,7 @@ fn config_export_carries_tag_slug() {
     run_test(async {
         let app = shared_app().await;
 
-        let category_id = format!("scat{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let category_id = format!("scat{}", &Uuid::now_v7().simple().to_string()[24..]);
         app.config_storage()
             .save(&ConfigEntity::Category(Category {
                 id: category_id.clone(),
@@ -663,7 +667,7 @@ fn config_export_carries_tag_slug() {
             .expect("failed to save category");
 
         let tag_id = Uuid::now_v7();
-        let slug = format!("slug-{}", &tag_id.simple().to_string()[..8]);
+        let slug = format!("slug-{}", tag_id.simple());
         let now = chrono::Utc::now().timestamp();
 
         app.config_storage()
@@ -744,7 +748,7 @@ fn config_round_trip_keeps_link_list_telephone_settings_and_allowed_values() {
     run_test(async {
         let app = shared_app().await;
 
-        let type_name = format!("b302cfg{}", &Uuid::now_v7().simple().to_string()[..8]);
+        let type_name = format!("b302cfg{}", &Uuid::now_v7().simple().to_string()[24..]);
         let fields = vec![
             trovato_sdk::types::FieldDefinition::new(
                 "field_link",
@@ -766,6 +770,7 @@ fn config_round_trip_keeps_link_list_telephone_settings_and_allowed_values() {
         let settings = serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() });
 
         let item_type = ItemType {
+            kind: "content".to_string(),
             type_name: type_name.clone(),
             label: "B302 Config Round Trip".to_string(),
             description: Some("link/list/telephone config round trip".to_string()),

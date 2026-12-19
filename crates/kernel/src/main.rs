@@ -32,6 +32,11 @@ use trovato_kernel::state::AppState;
 // workspace Cargo.toml, so `trovato --version` cannot drift from the release.
 #[command(name = "trovato", about = "Trovato", version)]
 struct Cli {
+    /// Run the command as this account, with exactly the access its roles grant.
+    /// Without it a command runs as the `system` service account.
+    #[arg(long = "as", global = true, value_name = "USER")]
+    acting_as: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -177,6 +182,12 @@ enum Commands {
     References {
         #[command(subcommand)]
         action: ReferencesAction,
+    },
+    /// The aggregate store (`item_aggregate`): counts kept as items change,
+    /// and the tag index they move with.
+    Aggregates {
+        #[command(subcommand)]
+        action: AggregatesAction,
     },
     /// Item and revision management commands.
     Item {
@@ -405,13 +416,19 @@ enum SiteAction {
         #[command(subcommand)]
         action: SitePluginAction,
     },
-    /// A site's own rate limit budgets, requests and writes a minute counted
-    /// on its own host across every server: show them, set either, or clear
-    /// both back to the install wide defaults (`rate_limit.site`,
-    /// `rate_limit.site_writes`). Live on every server within a second.
+    /// A site's own limits: its request and write budgets, a minute counted
+    /// on its own host across every server, and its share of the redirect
+    /// and alias caches, a percentage. Show them, set any, or clear them back
+    /// to the install wide defaults (`rate_limit.site`,
+    /// `rate_limit.site_writes`, `rate_limit.site_cache_share`). `default`
+    /// names the network itself, which has only a cache share. With
+    /// `--default-cache-share` and no site, set the install wide share; with
+    /// `--report`, print the sites that met a limit in the last 7 days. Live
+    /// on every server within a second.
     Limits {
-        /// The site's machine name.
-        machine_name: String,
+        /// The site's machine name (`default` for the network).
+        #[arg(required_unless_present_any = ["report", "default_cache_share"])]
+        machine_name: Option<String>,
         /// Requests a minute on the site's host (static files excepted).
         #[arg(long)]
         requests: Option<u32>,
@@ -419,9 +436,30 @@ enum SiteAction {
         /// site's host.
         #[arg(long)]
         writes: Option<u32>,
+        /// The site's share of each of the redirect and alias caches, a
+        /// percentage from 1 to 100.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        cache_share: Option<u8>,
         /// Give the site the install wide defaults again.
-        #[arg(long, conflicts_with_all = ["requests", "writes"])]
+        #[arg(long, conflicts_with_all = ["requests", "writes", "cache_share"])]
         clear: bool,
+        /// Set the install wide cache share, a percentage from 1 to 100, for
+        /// every site without its own (`TROVATO_RATE_LIMIT_SITE_CACHE_SHARE`,
+        /// when set, wins over it).
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(1..=100),
+            conflicts_with_all = ["machine_name", "requests", "writes", "cache_share", "clear"]
+        )]
+        default_cache_share: Option<u8>,
+        /// Print every site that met a limit in the last 7 days, most events
+        /// in the last 24 hours first: the network administrator's report
+        /// (`/admin/network/limits`) as plain text.
+        #[arg(
+            long,
+            conflicts_with_all = ["machine_name", "requests", "writes", "cache_share", "clear", "default_cache_share"]
+        )]
+        report: bool,
     },
 }
 
@@ -523,8 +561,8 @@ enum SiteRoleAction {
     },
     /// Take permissions from one of the site's roles, printing how many it
     /// held; with no `--permission`, delete a role the site added. The roles
-    /// every site has (`owner`, `author`, `moderator`, `anonymous user`,
-    /// `authenticated user`) are never deleted.
+    /// every site has (`owner`, `author`, `moderator`, `anonymous`,
+    /// `authenticated`) are never deleted.
     Remove {
         /// The site's machine name.
         machine_name: String,
@@ -788,6 +826,23 @@ enum ReferencesAction {
 }
 
 #[derive(Subcommand)]
+enum AggregatesAction {
+    /// Recount the aggregates from their source, online: for `tagged`, the
+    /// tag index is rewritten from the items' fields (1,000 items per
+    /// transaction), then each tag's count is recounted in its own short
+    /// transaction under the count's row lock, so no write made meanwhile is
+    /// lost or counted twice. Safe to run on a live site, and again. Run once
+    /// after upgrading to the release that adds the store, and to repair it.
+    Rebuild {
+        /// The aggregate to rebuild (`tagged`); every one otherwise.
+        name: Option<String>,
+        /// Rebuild only this site (its machine name); every site otherwise.
+        #[arg(long)]
+        site: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LocaleAction {
     /// Import a gettext `.po` file's translations of the interface into one
     /// language: every translated entry, added or replacing the one stored.
@@ -916,14 +971,14 @@ enum UserAction {
     RoleAdd {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// Take a role away from a user.
     RoleRemove {
         /// Username.
         username: String,
-        /// Role name.
+        /// Role machine name (as `trovato user roles` lists it).
         role: String,
     },
     /// List the roles a user holds.
@@ -1022,6 +1077,36 @@ enum StageAction {
         #[arg(long)]
         id: Option<Uuid>,
     },
+    /// Undo a whole publish (B432): Live returns to how it was before it for
+    /// everything it touched, through a publish of its own. With --review,
+    /// print what the undo would change, its conflicts (a Live edit since
+    /// the publish, skipped unless named with --overwrite) and the
+    /// fingerprint; without, undo exactly what that review showed.
+    Undo {
+        /// The publish record, by id (`trovato stage publishes` lists them).
+        publish_id: Uuid,
+        /// Only print the review; nothing is published.
+        #[arg(long)]
+        review: bool,
+        /// The fingerprint `trovato stage undo --review` printed.
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Overwrite this conflict (`type:id`), losing the Live edit; every
+        /// other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Print the review or the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete publish records older than a number of days. A pruned
+    /// publish can no longer be undone; records are otherwise kept forever.
+    PrunePublishes {
+        /// Delete the records of publishes that finished more than this many
+        /// days ago.
+        #[arg(long, value_name = "DAYS")]
+        older_than: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1030,9 +1115,9 @@ enum ItemAction {
     /// revision nothing in the UI should offer deleting through a browser (a
     /// test edit, a private draft caught in history). Refused the same way
     /// the route is: the current revision (exit nonzero), one that does not
-    /// belong to the item or does not exist (exit nonzero). Runs as an
-    /// administrator, the same bypass `user role-add` and the rest of this
-    /// CLI run as: whoever can reach the database already has it.
+    /// belong to the item or does not exist (exit nonzero), and a revision the
+    /// account the command acts as (`--as`, else the item's site's `system`
+    /// account) may not delete (exit nonzero).
     RevisionDelete {
         /// The item's id.
         item: Uuid,
@@ -1042,10 +1127,10 @@ enum ItemAction {
     /// Delete one or more items with everything that goes with each: its
     /// revisions, comments, URL aliases, menu links, file references and
     /// search index entry, firing `tap_item_delete`. The same delete the
-    /// admin delete button makes (`ItemService::delete`), run as an
-    /// administrator like `revision-delete`. Prints one line per id and exits
-    /// nonzero if any id was not found or failed; the others are still
-    /// deleted. No confirmation prompt.
+    /// admin delete button makes (`ItemService::delete`), as the account
+    /// `revision-delete` acts as, decided on each item's own site. Prints one
+    /// line per id and exits nonzero if any id was not found, refused or
+    /// failed; the others are still deleted. No confirmation prompt.
     Delete {
         /// The ids of the items to delete.
         #[arg(required = true, value_name = "ID")]
@@ -1079,6 +1164,13 @@ enum PluginAction {
     },
     /// Disable a plugin.
     Disable {
+        /// Plugin machine name.
+        name: String,
+    },
+    /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
+    /// tables its migrations created are dropped and its migrations and
+    /// status forgotten. Refused while it is enabled. Its files stay.
+    Uninstall {
         /// Plugin machine name.
         name: String,
     },
@@ -1120,6 +1212,9 @@ async fn main() -> Result<()> {
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
     let cli = Cli::parse();
+    if let Some(name) = cli.acting_as.clone() {
+        services::operator::set_acting_as(name);
+    }
     // `trovato doc` reads one file and needs no database, Redis, config or
     // logging, so it runs before any of them is set up.
     if let Some(Commands::Doc { action }) = &cli.command {
@@ -1167,6 +1262,7 @@ async fn main() -> Result<()> {
         Some(Commands::Domain { action }) => run_domain_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::References { action }) => run_references_command(action).await,
+        Some(Commands::Aggregates { action }) => run_aggregates_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Drupal { action }) => run_drupal_command(action).await,
@@ -2051,8 +2147,11 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
+    // The address the socket really holds, as "Server listening" reports it
+    // later: a `PORT=0` server waiting here is reachable only on this port.
+    let bound = listener.local_addr().unwrap_or(addr);
     let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
-    info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
+    info!(%addr, %bound, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
     tokio::pin!(signal);
@@ -2321,16 +2420,27 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             return Ok(());
         }
         PluginAction::Install { name } => {
-            plugin::cli::cmd_plugin_install(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_install(&state, &name).await?;
         }
         PluginAction::Migrate { name } => {
             plugin::cli::cmd_plugin_migrate(&pool, &config.plugins_dirs, name.as_deref()).await?;
         }
         PluginAction::Enable { name } => {
-            plugin::cli::cmd_plugin_enable(&pool, &config.plugins_dirs, &name).await?;
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_enable(&state, &name).await?;
         }
-        PluginAction::Disable { name } => {
-            plugin::cli::cmd_plugin_disable(&pool, &config.slots, &name).await?;
+        PluginAction::Disable { name } => match lifecycle_state(&config).await {
+            Ok(state) => plugin::cli::cmd_plugin_disable(&state, &config.slots, &name).await?,
+            // A plugin that stops the plugins loading must still be possible
+            // to turn off: disabled without its tap_disable, which says so.
+            Err(e) => {
+                plugin::cli::cmd_plugin_disable_unloaded(&pool, &config.slots, &name, &e).await?;
+            }
+        },
+        PluginAction::Uninstall { name } => {
+            let state = lifecycle_state(&config).await?;
+            plugin::cli::cmd_plugin_uninstall(&state, &name).await?;
         }
         PluginAction::SiteTables {
             name,
@@ -2361,7 +2471,22 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
                      operator_assigned"
                 )
             })?;
-            let changed = plugin::site_plugins::set_policy(&pool, &name, parsed).await?;
+            // In `host` mode a policy changes which sites run the plugin, so
+            // its tap_enable and tap_disable run there (`plugin::lifecycle`).
+            let changed = if matches!(
+                config.runtime.tenant_resolution,
+                trovato_kernel::middleware::TenantResolution::Host
+            ) {
+                let state = lifecycle_state(&config).await?;
+                let (changed, warnings) =
+                    plugin::lifecycle::set_policy(&state, &name, parsed).await?;
+                for warning in warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                changed
+            } else {
+                plugin::site_plugins::set_policy(&pool, &name, parsed).await?
+            };
             println!(
                 "{name} is {parsed} on sites{}.",
                 if changed { "" } else { " (it already was)" }
@@ -2382,6 +2507,15 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
 
     Ok(())
+}
+
+/// The application state a plugin lifecycle command calls the plugin's taps
+/// with ([`plugin::lifecycle`]): the plugins loaded as `trovato serve` loads
+/// them, without a starting server's writes ([`AppState::for_inspection`]).
+async fn lifecycle_state(config: &Config) -> Result<AppState> {
+    AppState::for_inspection(config)
+        .await
+        .context("failed to load the plugins")
 }
 
 /// Run a config CLI command with a minimal context (pool only).
@@ -2414,7 +2548,14 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
                 &config.files_url,
             )?,
         )
-        .with_upload_ceiling(config.runtime.upload_max_file_size),
+        .with_upload_ceiling(config.runtime.upload_max_file_size)
+        .with_scan_unavailable(
+            config
+                .slots
+                .providers(trovato_kernel::slots::FILE_SCAN)
+                .iter()
+                .any(|p| matches!(p, trovato_kernel::slots::Provider::Plugin(_))),
+        ),
     );
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
@@ -2426,6 +2567,13 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             config.runtime.tenant_resolution,
             trovato_kernel::middleware::TenantResolution::Host
         ));
+    // An import that writes calls the plugins' taps as every other writer
+    // does: a plugin status it switches through `plugin::lifecycle`, a tag it
+    // writes through `gather::term_taps`, which loading the plugins connects.
+    let storage = match &action {
+        ConfigAction::Import { dry_run: false, .. } => storage.with_lifecycle(config.clone()),
+        _ => storage,
+    };
     // The field kinds the enabled plugins declare, so an import can check the
     // values of a plugin kind (nothing is loaded when no enabled plugin
     // declares one). An export reads no values through them, so it loads none.
@@ -2605,9 +2753,12 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
             }
             if already {
-                println!("User '{username}' already had role '{}'.", role.name);
+                println!(
+                    "User '{username}' already had role '{}'.",
+                    role.machine_name
+                );
             } else {
-                println!("User '{username}' now has role '{}'.", role.name);
+                println!("User '{username}' now has role '{}'.", role.machine_name);
                 println!(
                     "{}",
                     bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2625,7 +2776,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                     .await?;
             tx.commit().await?;
             services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
-            println!("User '{username}' no longer has role '{}'.", role.name);
+            println!(
+                "User '{username}' no longer has role '{}'.",
+                role.machine_name
+            );
             println!(
                 "{}",
                 bump_from_cli(&config, &[CacheKind::Permissions]).await
@@ -2661,7 +2815,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             } else {
                 println!("User '{username}' holds {} role(s):", roles.len());
                 for role in roles {
-                    println!("  {}", role.name);
+                    println!("  {}", role.machine_name);
                 }
             }
         }
@@ -2691,21 +2845,20 @@ async fn set_site_enabled(
     Ok(())
 }
 
-/// `trovato site limits`: show a site's budgets, or set the ones given (the
-/// other kept) or clear both, then the bump that tells every server.
+/// `trovato site limits <site>`: show a site's budgets and cache share, or
+/// set the ones given (the others kept) or clear them all, then the bump
+/// that tells every server.
 async fn site_limits(
     pool: &sqlx::PgPool,
     config: &Config,
     machine_name: &str,
-    requests: Option<u32>,
-    writes: Option<u32>,
+    change: trovato_kernel::middleware::SiteRateLimits,
     clear: bool,
 ) -> Result<()> {
-    let change = trovato_kernel::middleware::SiteRateLimits { requests, writes };
     let changed = clear || change != Default::default();
     // A change is merged into what is stored in one statement, never read
-    // here and written back whole, so a concurrent change of the other
-    // budget is kept.
+    // here and written back whole, so a concurrent change of another limit
+    // is kept.
     let limits = if clear {
         let cleared = trovato_kernel::middleware::SiteRateLimits::default();
         services::site_roles::set_rate_limits(pool, machine_name, cleared).await?;
@@ -2715,22 +2868,92 @@ async fn site_limits(
     } else {
         services::site_roles::rate_limits(pool, machine_name).await?
     };
-    let defaults = trovato_kernel::middleware::RateLimitConfig::default();
+    let defaults = trovato_kernel::state::rate_limit_config_from(pool).await;
+    let default_share = stored_default_cache_share(pool, config).await?;
     let describe = |own: Option<u32>, default: u32, what: &str| match own {
         Some(n) => format!("{n} {what} a minute (its own)"),
-        None => format!("{what} a minute: the install default ({default} unless configured)"),
+        None => format!("{what} a minute: the install default ({default})"),
     };
-    println!(
-        "{machine_name}: {}; {}.",
-        describe(limits.requests, defaults.site.0, "requests"),
-        describe(limits.writes, defaults.site_writes.0, "writes"),
-    );
+    let share = match limits.cache_share {
+        Some(share) => format!("cache share {share}% of each cache (its own)"),
+        None => format!("cache share: the install default ({default_share}% of each cache)"),
+    };
+    if machine_name == "default" {
+        println!("{machine_name} (the network): {share}.");
+    } else {
+        println!(
+            "{machine_name}: {}; {}; {share}.",
+            describe(limits.requests, defaults.site.0, "requests"),
+            describe(limits.writes, defaults.site_writes.0, "writes"),
+        );
+    }
     if changed {
         println!(
             "{}",
             bump_from_cli(config, &[CacheKind::TenantDomains]).await
         );
     }
+    Ok(())
+}
+
+/// The install wide cache share as a server would read it: the environment
+/// variable, else the stored setting, else the default.
+async fn stored_default_cache_share(pool: &sqlx::PgPool, config: &Config) -> Result<u8> {
+    use trovato_kernel::cache::site_share::{SHARE_CONFIG_KEY, effective_default_percent};
+    let stored = if config.runtime.site_cache_share.is_some() {
+        None
+    } else {
+        trovato_kernel::models::SiteConfig::get(pool, SHARE_CONFIG_KEY).await?
+    };
+    Ok(effective_default_percent(
+        config.runtime.site_cache_share,
+        stored.as_ref(),
+    ))
+}
+
+/// `trovato site limits --default-cache-share <percent>`: store the install
+/// wide share and tell every server.
+async fn set_default_cache_share(pool: &sqlx::PgPool, config: &Config, share: u8) -> Result<()> {
+    use trovato_kernel::cache::site_share::{SHARE_CONFIG_KEY, SHARE_ENV};
+    trovato_kernel::models::SiteConfig::set(pool, SHARE_CONFIG_KEY, serde_json::json!(share))
+        .await
+        .context("failed to store the install wide cache share")?;
+    println!("Every site without its own share now holds at most {share}% of each cache.");
+    if config.runtime.site_cache_share.is_some() {
+        println!(
+            "{SHARE_ENV} is set in this environment and wins over the setting where it is set."
+        );
+    }
+    println!(
+        "{}",
+        bump_from_cli(config, &[CacheKind::TenantDomains]).await
+    );
+    Ok(())
+}
+
+/// `trovato site limits --report`: the network administrator's limit report
+/// as plain text, built as the page builds it, with no server's cache fill.
+async fn site_limits_report(pool: &sqlx::PgPool, config: &Config) -> Result<()> {
+    use trovato_kernel::services::limit_report;
+    let directory = trovato_kernel::middleware::TenantDirectory::default();
+    directory.set_env_share(config.runtime.site_cache_share);
+    directory
+        .reload_from_db(pool)
+        .await
+        .context("failed to load the sites")?;
+    let policy = trovato_kernel::cache::site_share::installed().policy();
+    let limits = trovato_kernel::state::rate_limit_config_from(pool).await;
+    let redis = redis::Client::open(config.redis_url.as_str()).context("invalid REDIS_URL")?;
+    let inputs = limit_report::Inputs {
+        directory: &directory,
+        config: &limits,
+        policy: &policy,
+        fill: None,
+    };
+    let rows = limit_report::build(&redis, &inputs, chrono::Utc::now().timestamp())
+        .await
+        .context("failed to read the limit events")?;
+    print!("{}", limit_report::to_text(&rows));
     Ok(())
 }
 
@@ -3024,9 +3247,24 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
             machine_name,
             requests,
             writes,
+            cache_share,
             clear,
+            default_cache_share,
+            report,
         } => {
-            site_limits(&pool, &config, &machine_name, requests, writes, clear).await?;
+            if report {
+                site_limits_report(&pool, &config).await?;
+            } else if let Some(share) = default_cache_share {
+                set_default_cache_share(&pool, &config, share).await?;
+            } else {
+                let machine_name = machine_name.context("name the site whose limits to show")?;
+                let change = trovato_kernel::middleware::SiteRateLimits {
+                    requests,
+                    writes,
+                    cache_share,
+                };
+                site_limits(&pool, &config, &machine_name, change, clear).await?;
+            }
         }
         SiteAction::Enable { machine_name } => {
             set_site_enabled(&pool, &config, &machine_name, true).await?;
@@ -3042,15 +3280,16 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                     plugin,
                 } => (machine_name, plugin, false),
             };
-            let changed = if enable {
-                // The plugins' routes come from `tap_menu`, so the plugins are
-                // loaded, and the routes built, as `trovato serve` does, to
-                // refuse a plugin whose route shape another plugin on the
-                // site serves.
-                let (state, skips) = plugin_routes_from_cli(&config).await?;
+            // The plugins' routes come from `tap_menu`, so the plugins are
+            // loaded, and the routes built, as `trovato serve` does, to
+            // refuse a plugin whose route shape another plugin on the site
+            // serves; the same state calls the plugin's tap_enable or
+            // tap_disable on that site (`plugin::lifecycle`).
+            let (state, skips) = plugin_routes_from_cli(&config).await?;
+            let outcome = if enable {
                 let menus: Vec<_> = state.menu_registry().all().cloned().collect();
-                plugin::site_plugins::enable_for_site(
-                    &pool,
+                plugin::lifecycle::enable_on_site(
+                    &state,
                     &machine_name,
                     &plugin_name,
                     &menus,
@@ -3058,9 +3297,12 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
                 )
                 .await?
             } else {
-                plugin::site_plugins::set_for_site(&pool, &machine_name, &plugin_name, false)
-                    .await?
+                plugin::lifecycle::disable_on_site(&state, &machine_name, &plugin_name).await?
             };
+            for warning in &outcome.warnings {
+                eprintln!("Warning: {plugin_name}'s tap_disable failed: {warning}");
+            }
+            let changed = outcome.changed;
             println!(
                 "{plugin_name} is {} on {machine_name}{}.",
                 if enable { "enabled" } else { "disabled" },
@@ -3181,7 +3423,7 @@ async fn create_user_from_cli(
     .await;
     let mut roles = Vec::new();
     for name in &account.roles {
-        match models::Role::find_by_name(state.db(), name).await? {
+        match models::Role::find_by_machine_name(state.db(), name).await? {
             Some(role) => roles.push(role),
             None => problems.push(form::ValidationError::form(format!(
                 "Role '{name}' not found."
@@ -3219,7 +3461,7 @@ async fn create_user_from_cli(
     let mut missing = Vec::new();
     for role in &roles {
         if let Err(e) = state.roles().assign_to_user(user.id, role.id).await {
-            missing.push((role.name.as_str(), e));
+            missing.push((role.machine_name.as_str(), e));
         }
     }
     if !missing.is_empty() {
@@ -3246,7 +3488,7 @@ async fn create_user_from_cli(
     let status = if account.blocked { "blocked" } else { "active" };
     println!("Created {status} user '{}' ({}).", user.name, user.id);
     if !roles.is_empty() {
-        let names: Vec<&str> = roles.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = roles.iter().map(|r| r.machine_name.as_str()).collect();
         println!("Roles: {}.", names.join(", "));
     }
     if user.pass.is_empty() {
@@ -3536,26 +3778,28 @@ fn refusals_are_a_failure(report: &import::ImportReport) -> Result<()> {
     )
 }
 
-/// `trovato item`: an operator acting directly on an item, the same database
-/// access every other command here already has.
+/// `trovato item`: an operator acting directly on an item, as the account the
+/// command acts as (`--as`, else the `system` account), on the item's own site.
 async fn run_item_command(action: ItemAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
+    let operator = services::operator::resolve(&state).await?;
 
     match action {
         ItemAction::RevisionDelete { item, revision } => {
-            // The operator bypass every CLI command runs with (`user
-            // role-add`'s own doc, `docs/admin-permissions.md`): whoever can
-            // reach the database already has it, so `delete revisions` and
-            // delete access on the item are not asked again here.
-            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
-            match state
-                .items()
-                .delete_revision(item, revision, &operator)
-                .await
-            {
+            // Decided like the route: the account must see the item, hold
+            // `delete revisions` and delete access on it, on the item's site.
+            let Some(tenant) = item_site(&state, item).await? else {
+                anyhow::bail!("No such revision '{revision}' of item '{item}' (or no such item).");
+            };
+            let outcome = tenant_scope::scope(tenant, async {
+                let acting = operator.context(&state).await?;
+                Ok::<_, anyhow::Error>(state.items().delete_revision(item, revision, &acting).await)
+            })
+            .await?;
+            match outcome {
                 Ok(()) => {
                     println!("Revision '{revision}' of item '{item}' deleted.");
                 }
@@ -3565,10 +3809,10 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
                     );
                 }
                 Err(content::RevisionDeleted::Forbidden) => {
-                    // The administrator bypass makes this unreachable; kept
-                    // so a future change to `may_delete_revisions` that adds
-                    // a real refusal here fails loudly instead of silently.
-                    anyhow::bail!("Refused to delete revision '{revision}' of item '{item}'.");
+                    anyhow::bail!(
+                        "Refused to delete revision '{revision}' of item '{item}': the account \
+                         this command acts as may not (name another with --as)."
+                    );
                 }
                 Err(content::RevisionDeleted::Current) => {
                     anyhow::bail!(
@@ -3581,8 +3825,6 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
             }
         }
         ItemAction::Delete { ids } => {
-            // The same operator bypass as `revision-delete` above.
-            let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
             let mut failed = 0usize;
             let mut deleted = 0usize;
             for id in &ids {
@@ -3639,32 +3881,54 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
 /// Delete item `id` through `ItemService::delete` inside the scope of the
 /// site the item belongs to, as a request on that site's own host would: the
 /// menu links and aliases the delete takes with it are then that site's
-/// only, never another site's link at the same path. `Ok(false)` when there
-/// is no such item.
+/// only, never another site's link at the same path. The operator's access is
+/// decided there too: the site's own `system` account when no `--as` was
+/// given, so a network account's grants never reach the site. `Ok(false)`
+/// when there is no such item.
 async fn delete_item_in_its_site(
     state: &AppState,
     id: Uuid,
-    operator: &tap::UserContext,
+    operator: &services::operator::Operator,
 ) -> Result<bool> {
-    let Some((_, tenant)) = models::Item::find_by_id_with_tenant(state.db(), id).await? else {
+    let Some(scope) = item_site(state, id).await? else {
         return Ok(false);
     };
-    let scope = tenant_scope::Scope {
-        tenant,
-        network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
-    };
-    tenant_scope::scope(scope, state.items().delete(id, operator)).await
+    tenant_scope::scope(scope, async {
+        let acting = operator.context(state).await?;
+        state.items().delete(id, &acting).await
+    })
+    .await
 }
 
-/// Run a `trovato stage` command through `StageService`, as the operator
-/// (the administrator bypass every CLI command runs with).
+/// The scope of the site item `id` belongs to, as a request on that site's
+/// own host has it; `None` when there is no such item.
+async fn item_site(state: &AppState, id: Uuid) -> Result<Option<tenant_scope::Scope>> {
+    Ok(models::Item::find_by_id_with_tenant(state.db(), id)
+        .await?
+        .map(|(_, tenant)| tenant_scope::Scope {
+            tenant,
+            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+        }))
+}
+
+/// Run a `trovato stage` command through `StageService`. A `--as` account
+/// needs `publish stages`, as the stage pages ask; without `--as` the command
+/// acts with the database access whoever runs it already has, as the other
+/// commands that administer the install do.
 async fn run_stage_command(action: StageAction) -> Result<()> {
     use trovato_kernel::stage::review::{StaleReview, render_text, resolution_from};
     let config = Config::from_env().context("failed to load configuration")?;
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let resolved = services::operator::resolve(&state).await?;
+    let operator = resolved.context(&state).await?;
+    if resolved.is_person() && !operator.can("publish stages") {
+        anyhow::bail!(
+            "the account named by --as does not hold \"publish stages\", which every stage \
+             command needs"
+        );
+    }
     let stages = state.stage();
 
     match action {
@@ -3788,18 +4052,108 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {
                 for r in stages.publishes(stage_id).await? {
+                    let undone = r
+                        .undone_by
+                        .map(|by| format!("  undone by {by}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped){}",
                         r.id,
                         r.started,
                         r.counts.items_published,
                         r.counts.items_deleted,
                         r.counts.dependents_published,
                         r.counts.conflicts,
-                        r.counts.skipped
+                        r.counts.skipped,
+                        undone
                     );
                 }
             }
+        }
+        StageAction::Undo {
+            publish_id,
+            review,
+            fingerprint,
+            overwrite,
+            json,
+        } => {
+            let resolution = resolution_from(&overwrite, false);
+            let print_review = |review: &trovato_kernel::stage::review::StageReview| -> Result<()> {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(review)?);
+                } else {
+                    print!("{}", render_text(review));
+                }
+                Ok(())
+            };
+            if review || fingerprint.is_none() {
+                let (_, found) = stages
+                    .undo_review(publish_id, &operator, &resolution)
+                    .await?;
+                if !json && let Some(record) = stages.publish_record(publish_id).await? {
+                    println!(
+                        "{}",
+                        trovato_kernel::stage::undo::UndoCounts::of(&record.undo).sentence()
+                    );
+                    for gap in stages.undo_gaps(&record).await? {
+                        println!("{gap}");
+                    }
+                }
+                print_review(&found)?;
+                if !review {
+                    anyhow::bail!(
+                        "no --fingerprint: nothing was undone. Read the review above and undo \
+                         with --fingerprint {}",
+                        found.fingerprint
+                    );
+                }
+                return Ok(());
+            }
+            let fingerprint = fingerprint.unwrap_or_default();
+            match stages
+                .undo(publish_id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Undid publish {publish_id}: {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was undone: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        print_review(&stale.review)?;
+                        anyhow::bail!(
+                            "Live changed since that review; nothing was undone. Read the review \
+                             above and undo with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::PrunePublishes { older_than } => {
+            let pruned = stages.prune_publishes(older_than).await?;
+            println!(
+                "Deleted {pruned} publish records older than {older_than} days. They can no longer be undone."
+            );
         }
     }
     Ok(())
@@ -3807,7 +4161,9 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
 
 /// Resolve a username and a role name, or say which one was not found.
 ///
-/// Both lookups are by name rather than id, because a name is what an operator
+/// The role is found by its machine name, never its label: a label can be
+/// renamed and a machine name cannot. Both lookups are by name rather than id,
+/// because a name is what an operator
 /// has in front of them. Naming the missing one matters: "not found" on its own
 /// leaves them checking both.
 async fn find_user_and_role(
@@ -3818,7 +4174,7 @@ async fn find_user_and_role(
     let user = models::User::find_by_name(pool, username)
         .await?
         .context(format!("User '{username}' not found."))?;
-    let role = models::Role::find_by_name(pool, role)
+    let role = models::Role::find_by_machine_name(pool, role)
         .await?
         .context(format!("Role '{role}' not found."))?;
     Ok((user, role))
@@ -4146,6 +4502,29 @@ async fn run_references_command(action: ReferencesAction) -> Result<()> {
                     "Rebuilt the references of {} items on '{name}': {} references.",
                     report.items, report.references
                 );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `trovato aggregates rebuild`.
+async fn run_aggregates_command(action: AggregatesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        AggregatesAction::Rebuild { name, site } => {
+            let report =
+                trovato_kernel::aggregate::rebuild_site(&pool, name.as_deref(), site.as_deref())
+                    .await?;
+            println!("Indexed the tags of {} items.", report.items);
+            for (name, keys) in &report.keys {
+                println!("Recounted {keys} keys of '{name}'.");
+            }
+            if report.orphans > 0 {
+                println!("Deleted {} counts of deleted tags.", report.orphans);
             }
         }
     }

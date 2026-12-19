@@ -6,6 +6,7 @@ pub mod admin_access_rules;
 pub mod admin_ai_assistant;
 pub mod admin_ai_budget;
 pub mod admin_ai_chat;
+pub mod admin_ai_profile;
 pub mod admin_ai_provider;
 pub mod admin_ai_switch;
 pub mod admin_alias;
@@ -15,6 +16,7 @@ pub mod admin_config;
 pub mod admin_confirm;
 pub mod admin_content;
 pub mod admin_content_type;
+pub mod admin_customise;
 pub mod admin_dashboard;
 #[cfg(test)]
 mod admin_design_tests;
@@ -96,6 +98,7 @@ pub mod sitemap;
 mod sitemap_index;
 mod sitemap_items;
 mod sitemap_pages;
+pub mod stage_ui;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
@@ -180,7 +183,6 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(admin::router())
         .merge(password_reset::router())
         .merge(mail_webhook::router())
-        .merge(inbound::router())
         .merge(webauthn::router())
         .merge(sessions::router())
         .merge(recovery::router())

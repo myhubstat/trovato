@@ -21,7 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::models::SiteConfig;
-use crate::models::role::well_known::ANONYMOUS_ROLE_NAME;
+use crate::models::role::well_known::{ANONYMOUS_MACHINE_NAME, AUTHENTICATED_MACHINE_NAME};
 
 /// Site config key for budget configuration.
 const CONFIG_KEY: &str = "ai_token_budgets";
@@ -39,6 +39,14 @@ const CONFIG_KEY_PRICING: &str = "ai_pricing";
 /// limit for the provider as an explicit `0`. See `UPGRADING.md` for a site
 /// that relied on the old, unlimited default.
 pub const DEFAULT_ANONYMOUS_TOKEN_LIMIT: u64 = 100_000;
+
+/// The key the usage log records every anonymous visitor's AI calls under, so
+/// the shared anonymous cap can meter them. A usage bucket, not an account: it
+/// is never compared to learn who is acting ([`AiCaller::for_context`] decides
+/// that from the actor), and no row of `users` is read through it.
+///
+/// [`AiCaller::for_context`]: crate::services::ai_provider::AiCaller::for_context
+pub const ANONYMOUS_USAGE_KEY: Uuid = Uuid::nil();
 
 /// Price of a single model, per 1,000 tokens (P11c / D-44).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +320,23 @@ pub struct ProviderUsageSummary {
     pub request_count: i64,
 }
 
+/// One AI call whose prompt was traced: the usage page's "recent answers".
+#[derive(Debug, Clone, Serialize)]
+pub struct TracedCall {
+    /// Epoch seconds of the call.
+    pub created: i64,
+    /// Who made the call: `kernel_chat`, `kernel_assistant`.
+    pub source: String,
+    /// The person it was made for, `anonymous` for a visitor.
+    pub user_name: String,
+    /// The model that answered.
+    pub model: String,
+    /// SHA 256 of the system message sent, as lowercase hex.
+    pub prompt_hash: String,
+    /// The AI profile surface the message was assembled for.
+    pub profile_surface: String,
+}
+
 /// Summary of token usage by user.
 #[derive(Debug, Clone, Serialize)]
 pub struct UserUsageSummary {
@@ -535,13 +560,28 @@ impl AiTokenBudgetService {
 
     /// Record a usage entry in `ai_usage_log`.
     pub async fn record_usage(&self, pool: &PgPool, entry: UsageLogEntry) -> Result<()> {
+        self.record_usage_traced(pool, entry, None).await
+    }
+
+    /// Record a usage entry in `ai_usage_log`, with the prompt it came from.
+    ///
+    /// `trace` is `(prompt_hash, profile_surface)`: the SHA 256 of the system
+    /// message that was sent as lowercase hex, and the AI profile surface it
+    /// was assembled for. The prompt text is never stored.
+    pub async fn record_usage_traced(
+        &self,
+        pool: &PgPool,
+        entry: UsageLogEntry,
+        trace: Option<(String, String)>,
+    ) -> Result<()> {
+        let (prompt_hash, profile_surface) = trace.unzip();
         sqlx::query(
             r#"
             INSERT INTO ai_usage_log
                 (user_id, plugin_name, provider_id, operation, model,
                  prompt_tokens, completion_tokens, total_tokens, latency_ms,
-                 cost_estimate)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 cost_estimate, prompt_hash, profile_surface)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(entry.user_id)
@@ -554,6 +594,8 @@ impl AiTokenBudgetService {
         .bind(entry.total_tokens)
         .bind(entry.latency_ms)
         .bind(entry.cost_estimate)
+        .bind(prompt_hash)
+        .bind(profile_surface)
         .execute(pool)
         .await
         .context("failed to insert ai_usage_log entry")?;
@@ -682,22 +724,76 @@ impl AiTokenBudgetService {
     // Budget enforcement
     // -------------------------------------------------------------------------
 
-    /// Check whether a user's token budget allows a request.
+    /// Check whether the anonymous visitors' shared budget allows a request.
+    ///
+    /// Anonymous visitors share one site-level cap: the `anonymous user`
+    /// role's limit for this provider, metered against every call made for an
+    /// anonymous visitor (all recorded under [`ANONYMOUS_USAGE_KEY`]). An
+    /// explicit entry, 0 included, is honored as written; no entry at all gets
+    /// [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`], because nobody has to sign in to
+    /// reach these calls, and a site that never opened the budget screen
+    /// otherwise has no brake at all on anonymous spend. One visitor cannot be
+    /// told from another, so a per-visitor budget would be a per-IP budget,
+    /// which is what the rate limiter is for; this cap bounds the site's spend.
+    pub async fn check_anonymous_budget(
+        &self,
+        pool: &PgPool,
+        provider_id: &str,
+    ) -> Result<BudgetCheckResult> {
+        let config = self.get_config().await?;
+        let configured = config
+            .as_ref()
+            .and_then(|c| c.defaults.get(provider_id))
+            .and_then(|roles| roles.get(ANONYMOUS_MACHINE_NAME))
+            .copied();
+        let limit = configured.unwrap_or(DEFAULT_ANONYMOUS_TOKEN_LIMIT);
+        let period = config.as_ref().map_or(BudgetPeriod::Monthly, |c| c.period);
+        let action = config
+            .as_ref()
+            .map_or(BudgetAction::Deny, |c| c.action_on_limit);
+
+        if limit == 0 {
+            return Ok(BudgetCheckResult {
+                allowed: true,
+                remaining: None,
+                limit: 0,
+                used: 0,
+                action,
+            });
+        }
+
+        let since = period.period_start();
+        let used = self
+            .get_usage_for_period(pool, ANONYMOUS_USAGE_KEY, provider_id, since)
+            .await?;
+        Ok(if used >= limit {
+            BudgetCheckResult {
+                allowed: false,
+                remaining: Some(0),
+                limit,
+                used,
+                action,
+            }
+        } else {
+            BudgetCheckResult {
+                allowed: true,
+                remaining: Some(limit - used),
+                limit,
+                used,
+                action,
+            }
+        })
+    }
+
+    /// Check whether a signed in person's token budget allows a request.
     ///
     /// Resolves the effective limit using the budget resolution order:
     /// 1. Per-user override
     /// 2. Per-role default (highest among user's roles)
-    /// 3. Without configuration, anonymous callers share [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`] per provider and period. Other callers have unlimited usage.
+    /// 3. Without configuration, unlimited usage.
     ///
-    /// The nil user id is every anonymous visitor at once: its limit is the
-    /// `anonymous user` role's, a site-level cap on anonymous spend. Unlike
-    /// every other role, an anonymous visitor with no configured limit does
-    /// not fall through to "unlimited": it gets
-    /// [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`], because nobody has to sign in to
-    /// reach these calls, and a site that never opened the budget screen
-    /// otherwise has no brake at all on anonymous spend. An operator who
-    /// configures the anonymous role explicitly, including an explicit `0`,
-    /// still means exactly that: unlimited is a choice, not a default.
+    /// An anonymous visitor is [`Self::check_anonymous_budget`], chosen by who
+    /// is acting, never by an id.
     pub async fn check_budget(
         &self,
         pool: &PgPool,
@@ -705,59 +801,6 @@ impl AiTokenBudgetService {
         provider_id: &str,
     ) -> Result<BudgetCheckResult> {
         let config = self.get_config().await?;
-
-        if user_id.is_nil() {
-            // Anonymous visitors share one site-level cap: the `anonymous
-            // user` role's limit for this provider, metered against every
-            // call made for an anonymous visitor (all recorded under the nil
-            // user id). An explicit entry, 0 included, is honored as written;
-            // no entry at all gets the default cap. One visitor cannot be
-            // told from another, so a per-visitor budget would be a per-IP
-            // budget, which is what the rate limiter is for; this cap bounds
-            // the site's spend.
-            let configured = config
-                .as_ref()
-                .and_then(|c| c.defaults.get(provider_id))
-                .and_then(|roles| roles.get(ANONYMOUS_ROLE_NAME))
-                .copied();
-            let limit = configured.unwrap_or(DEFAULT_ANONYMOUS_TOKEN_LIMIT);
-            let period = config.as_ref().map_or(BudgetPeriod::Monthly, |c| c.period);
-            let action = config
-                .as_ref()
-                .map_or(BudgetAction::Deny, |c| c.action_on_limit);
-
-            if limit == 0 {
-                return Ok(BudgetCheckResult {
-                    allowed: true,
-                    remaining: None,
-                    limit: 0,
-                    used: 0,
-                    action,
-                });
-            }
-
-            let since = period.period_start();
-            let used = self
-                .get_usage_for_period(pool, user_id, provider_id, since)
-                .await?;
-            return Ok(if used >= limit {
-                BudgetCheckResult {
-                    allowed: false,
-                    remaining: Some(0),
-                    limit,
-                    used,
-                    action,
-                }
-            } else {
-                BudgetCheckResult {
-                    allowed: true,
-                    remaining: Some(limit - used),
-                    limit,
-                    used,
-                    action,
-                }
-            });
-        }
 
         let Some(config) = config else {
             return Ok(BudgetCheckResult {
@@ -974,7 +1017,7 @@ impl AiTokenBudgetService {
 
         let mut highest_limit: Option<u64> = None;
         for role in &roles {
-            if let Some(&role_limit) = provider_defaults.get(&role.name) {
+            if let Some(&role_limit) = provider_defaults.get(&role.machine_name) {
                 if role_limit == 0 {
                     return Ok(0); // Any role with 0 → unlimited
                 }
@@ -983,8 +1026,9 @@ impl AiTokenBudgetService {
             }
         }
 
-        // Also check "authenticated" pseudo-role for any logged-in user
-        if let Some(&auth_limit) = provider_defaults.get("authenticated") {
+        // Every signed in user holds the authenticated role, whether or not it
+        // is listed among their assigned roles, so its limit applies to all.
+        if let Some(&auth_limit) = provider_defaults.get(AUTHENTICATED_MACHINE_NAME) {
             if auth_limit == 0 {
                 return Ok(0);
             }
@@ -1025,6 +1069,39 @@ impl AiTokenBudgetService {
                     provider_id,
                     total_tokens,
                     request_count,
+                },
+            )
+            .collect())
+    }
+
+    /// The latest `limit` calls that recorded a prompt hash, newest first.
+    pub async fn recent_traced_calls(&self, limit: i64) -> Result<Vec<TracedCall>> {
+        let rows = sqlx::query_as::<_, (i64, String, Option<String>, String, String, String)>(
+            r#"
+            SELECT l.created, l.plugin_name, u.name, l.model,
+                   l.prompt_hash, COALESCE(l.profile_surface, '')
+            FROM ai_usage_log l
+            LEFT JOIN users u ON l.user_id = u.id
+            WHERE l.prompt_hash IS NOT NULL
+            ORDER BY l.created DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(limit)
+        .fetch_all(&self.db)
+        .await
+        .context("failed to query traced calls")?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(created, source, user_name, model, prompt_hash, profile_surface)| TracedCall {
+                    created,
+                    source,
+                    user_name: user_name.unwrap_or_else(|| "anonymous".to_string()),
+                    model,
+                    prompt_hash,
+                    profile_surface,
                 },
             )
             .collect())

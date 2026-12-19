@@ -12,6 +12,68 @@ shown; the rest of the screens are.
 Nothing on these screens needs JavaScript, and every control can be reached
 with the keyboard.
 
+## Working in a stage
+
+Anyone with the `use stages` permission sees, at the top of every admin page,
+where their edits go: *Editing Live*, or *Editing in: Spring campaign*. The
+words say it; the colour of the bar only repeats it. Beside them, *Work in*
+lists Live and every stage, and *Switch* moves you to the one you choose and
+brings you back to the page you were on. It is an ordinary form, so it works
+without JavaScript. With `publish stages`, in a stage, the bar also links to
+the stage's review: *Review and publish (12 changes, 2 need a decision)*.
+
+![Editing in a stage](screenshots/B431/01-indicator-stage.png)
+
+![Editing Live](screenshots/B431/02-indicator-live.png)
+
+![Choosing a stage](screenshots/B431/03-switcher-open.png)
+
+While you work in a stage, every page of the site you open says so at the
+top: *You are previewing Spring campaign. Visitors see Live.* with *Switch to
+Live*, and for a publisher *Review and publish*. Visitors who are not signed
+in, and anyone working on Live, never see it.
+
+![The preview banner](screenshots/B431/04-preview-banner.png)
+
+### Notices on the edit form
+
+The edit form tells you when the item you are editing is also changed
+somewhere else. Nothing is blocked: you can always save, and the review page
+decides what a publish keeps.
+
+- In a stage, when Live was edited after your stage's change: *Live was edited
+  after this change was staged (Anna, 1 December). Publishing will ask whether
+  to keep Live's edit or this one.*
+- In a stage, when another stage changes the same item: *Also changed in
+  Autumn campaign.*
+- On Live, when a stage changes the item: *Also changed in Spring campaign.
+  Publishing that stage will ask whether to keep this edit.*
+
+A stage is named only to someone who may use stages; anyone else reads
+*another stage*. These notices come from the same rules as the review page's
+conflicts, so the two never disagree.
+
+![Live changed after staging](screenshots/B431/05-notice-live-modified.png)
+
+![Also changed in another stage](screenshots/B431/06-notice-also-in-stage.png)
+
+![Editing on Live an item a stage changes](screenshots/B431/07-notice-on-live.png)
+
+After a save in a stage the message says where it went: *Saved in Spring
+campaign. Not on Live until the stage is published.*
+
+![After a save in a stage](screenshots/B431/08-saved-flash.png)
+
+### The content list
+
+*Content* (`/admin/content`) has a *Stage* column for anyone who may use
+stages: *Live*, or the stage an item was created in, then each stage that
+changes or deletes it, and *Needs a decision* when publishing will ask about
+it. The filter *Changed in stage* lists only what one stage creates, changes
+or deletes.
+
+![The content list filtered by a stage](screenshots/B431/09-content-list-stage.png)
+
 ## The stages list
 
 *Content, Stages* (`/admin/content/stages`) lists every stage except Live:
@@ -106,6 +168,72 @@ even when the staged version that replaced it is older:
 
 ![Live before and after a publish](screenshots/B430/11-result-compare.png)
 
+## Undoing a publish
+
+A publish can be undone in one step. The result page, and each publish in
+the stage's list of recent publishes, has *Undo this publish*. It opens a
+confirm page that says in sentences what goes back, for example *1 item
+returns to its earlier version, 1 new item is removed, 1 deleted item and its
+alias and its menu link come back.* Everything that publish touched returns
+to how it was on Live before it: a changed item gets its earlier version back
+as a new revision of the same item, a new item is removed, a deleted item
+comes back with its revisions, its URL alias and its menu link, and a moved
+alias moves back.
+
+![The result page, with Undo this publish](screenshots/B432/01-result-with-undo.png)
+
+Opening the confirm page changes nothing. It has one button, *Undo publish*,
+which first checks Live. When nothing needs a decision, the undo is carried
+out in that same step:
+
+![The undo, confirm](screenshots/B432/02-undo-confirm-clean.png)
+
+When Live changed since the publish, the button changes nothing yet and the
+confirm page asks about each change the way the review page asks about a
+conflict. That covers an item edited on Live, an alias or menu link edited in
+place, and an alias or menu link added to an item the undo would remove.
+*Skip*, the default, keeps what Live has now; *Overwrite* puts back what was
+there before the publish and says what is lost. A later edit is never thrown
+away unless you choose Overwrite.
+
+![The undo, with a later Live edit to decide](screenshots/B432/03-undo-confirm-conflict.png)
+
+An item the publish changed that was deleted from Live since cannot get its
+earlier version back. The confirm page names it before the button, and the
+rest of the undo goes ahead. A menu link that comes back returns under its
+parent when the parent comes back too, and a deleted item comes back with the
+references other items make to it.
+
+The undo is a publish of its own: you land on its result page, which offers
+*Undo this publish* in turn, and the original publish's page says it was
+undone, with a link to the undo. A publish can be undone once; its page links
+the undo instead. A publish is undone the same way after its stage was
+deleted. If something on Live changed between the confirm page and the
+button, nothing is changed and the confirm page comes back, saying so.
+
+![The undo's own result page](screenshots/B432/04-undo-result.png)
+
+An item, its alias and its menu link on Live before the publish, after it,
+and after the undo:
+
+![Before the publish](screenshots/B432/05-live-before.png)
+![After the publish](screenshots/B432/06-live-after.png)
+![After the undo](screenshots/B432/07-live-after-undo.png)
+
+From the command line, `trovato stage undo <publish-id> --review` prepares the
+undo and prints it with its fingerprint, and `trovato stage undo <publish-id>
+--fingerprint <hex>` carries it out. To lose a later Live edit, give
+`--overwrite <entity>` for it to both: the fingerprint belongs to the review of
+those exact choices, so review with `--review --overwrite <entity>` and undo
+with the same `--overwrite`. The stage an undo is prepared on holds that undo
+and nothing else: it cannot be published or discarded from on its own, and an
+undo whose stage was changed after it was prepared is refused.
+
+Publish records are kept forever; `trovato stage prune-publishes --older-than
+<days>` deletes old ones, which can then no longer be undone. A revision the
+retention policy removed does not come back with an undo, and erasing an
+account removes what the records kept of that account's content.
+
 ## Compare
 
 *Compare with Live* shows one change field by field: Live's version against
@@ -129,4 +257,5 @@ removed: the confirm page comes back, saying so, with what goes with it now.
 ## For developers
 
 The screens and the service behind them are described in
-[the stage workflow design](design/stage-workflow.md), section 12.
+[the stage workflow design](design/stage-workflow.md), section 12; undoing a
+publish in section 14.

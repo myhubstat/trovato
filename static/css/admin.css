@@ -846,6 +846,74 @@
         font-weight: 700;
     }
 
+    /* The stage indicator (B431): where the viewer works, under the
+       masthead on every admin page. The words say it; the colour only
+       repeats it. */
+    .admin-stage {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2) var(--space-5);
+        padding: var(--space-2) var(--space-5);
+        background: var(--surface-sunken);
+        border-block-end: 1px solid var(--border);
+    }
+
+    .admin-stage--staged {
+        background: var(--warning-surface);
+        border-block-end-color: var(--border-strong);
+        border-inline-start: 4px solid var(--accent);
+    }
+
+    .admin-stage__status {
+        margin: 0;
+    }
+
+    /* The switch form is drawn by the form renderer: its select and its
+       button sit in their own wrappers, laid out here in one row. */
+    .admin-stage__switch,
+    .admin-stage__switch .form-item,
+    .admin-stage__switch .form-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+        min-inline-size: 0;
+        max-inline-size: 100%;
+    }
+
+    /* The label stays beside its select; the select gives way first. */
+    .admin-stage__switch .form-item {
+        flex-wrap: nowrap;
+    }
+
+    .admin-stage__switch .form-item__label {
+        margin: 0;
+        font-weight: 600;
+    }
+
+    .admin-stage__switch select {
+        inline-size: auto;
+        min-inline-size: 0;
+        max-inline-size: min(20rem, 100%);
+        min-block-size: var(--target);
+        margin: 0;
+    }
+
+    .admin-stage__review {
+        color: var(--link);
+    }
+
+    .stage-cell__change,
+    .stage-cell__decision {
+        display: block;
+        font-size: 0.875em;
+    }
+
+    .stage-cell__decision {
+        color: var(--danger);
+    }
+
     /* The AI switch banner (B409b): on every admin page while any AI is off. */
     .ai-switch-banner {
         margin-block-end: var(--space-5);
@@ -926,6 +994,38 @@
     .admin-card--nested {
         padding: var(--space-4);
         background: var(--surface-sunken);
+    }
+
+    /* The network's limit report (BG66c): counts and limits each on one
+       line, the command under the site's name. */
+    .network-limits td {
+        white-space: nowrap;
+    }
+
+    .network-limits tbody th {
+        min-inline-size: 16rem;
+    }
+
+    /* Wrapped headings keep the count columns as narrow as their counts,
+       so the table fits the page instead of scrolling. */
+    .table.network-limits thead th {
+        white-space: normal;
+    }
+
+    .network-limits .limit-line {
+        display: block;
+    }
+
+    .network-limits .limit-command {
+        display: block;
+        margin-block-start: var(--space-2);
+        font-size: 0.875em;
+        white-space: normal;
+    }
+
+    /* A flag and its value wrap together, never between a flag's hyphens. */
+    .network-limits .limit-arg {
+        white-space: nowrap;
     }
 
     /* Tables. A wide table scrolls inside its own labelled region, never the
@@ -2061,6 +2161,136 @@
         color: var(--danger);
     }
 
+    .theme-card__shots {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .theme-card__actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+    }
+
+    .theme-card__weight {
+        color: var(--text-muted);
+    }
+
+    /* Tab scrolls a control no further than the edge; leave room for its ring. */
+    :root:has(.theme-card) {
+        scroll-padding-bottom: var(--space-6);
+    }
+
+    /* The customise screen. Its action bar wraps to three rows on a phone. */
+    :root:has(.action-bar) {
+        scroll-padding-bottom: 11rem;
+    }
+
+    .customise-status:not(:empty) {
+        padding: var(--space-3);
+        margin-block: var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .customise-field {
+        border: 0;
+        padding: 0;
+        margin-block: var(--space-4);
+    }
+
+    .palette-picks,
+    .accent-picks,
+    .own-colour-picks {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-3);
+    }
+
+    .palette-pick,
+    .accent-pick {
+        display: grid;
+        gap: var(--space-1);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .palette-pick:has(input:checked),
+    .accent-pick:has(input:checked) {
+        border-color: var(--accent);
+        outline: 2px solid var(--accent);
+    }
+
+    .palette-swatch {
+        inline-size: 10rem;
+        block-size: auto;
+        border: 1px solid var(--border);
+    }
+
+    .accent-dot {
+        inline-size: 1.5rem;
+        block-size: 1.5rem;
+    }
+
+    .scheme-pick {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--space-2);
+        min-block-size: var(--target-primary);
+        margin-inline-end: var(--space-4);
+    }
+
+    .own-colours {
+        display: none;
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .own-colours {
+        display: block;
+    }
+
+    .customise:has(input[name="colours"][value="own"]:checked) .accent-group {
+        display: none;
+    }
+
+    .own-colour {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+
+    .own-colour input {
+        min-block-size: var(--target-primary);
+        min-inline-size: var(--target-primary);
+    }
+
+    .accent-compare__row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-4);
+        align-items: center;
+    }
+
+    .accent-compare__sentence {
+        flex-basis: 100%;
+        margin: 0;
+    }
+
+    .action-bar {
+        position: sticky;
+        inset-block-end: 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        padding: var(--space-3);
+        background: var(--card-surface);
+        border-block-start: 1px solid var(--border);
+    }
+
     /* Media. */
     .media-grid {
         display: grid;
@@ -2226,6 +2456,11 @@
         .local-tasks__link[aria-current="page"]:focus-visible {
             outline: 3px solid Highlight;
             outline-offset: var(--focus-offset);
+        }
+
+        /* The section toggles are buttons, which keep an edge with the fills gone. */
+        .admin-nav__toggle {
+            border: 1px solid ButtonText;
         }
 
         .icon-chip {
@@ -2869,4 +3104,48 @@
 }
 .batch-progress__cancel {
     margin-top: 0.75rem;
+}
+
+/* The stage indicator's switch form (B431) is drawn by the form renderer,
+   whose field and action wrappers take their spacing from forms.css. That
+   sheet is unlayered, so it outranks every layer above: the switch's row
+   spacing is set here, unlayered as well. */
+.admin-stage__switch .form-item,
+.admin-stage__switch .form-actions {
+    margin: 0;
+}
+
+.admin-stage__switch .form-item__label {
+    margin: 0;
+    white-space: nowrap;
+}
+
+/* The AI profile pages (B407b): the effective prompt panel, the character
+   count under a capped field, and a scope's override group. */
+.ai-prompt {
+    margin-block: var(--space-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md, 0.375rem);
+    padding: var(--space-3) var(--space-4);
+}
+.ai-prompt > summary {
+    cursor: pointer;
+    font-weight: 650;
+}
+.ai-prompt__text {
+    margin: var(--space-3) 0 0;
+    padding: var(--space-3);
+    background: var(--surface-sunken);
+    border-radius: var(--radius-md, 0.375rem);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 32rem;
+    overflow: auto;
+}
+.ai-count--over {
+    color: var(--danger);
+    font-weight: 650;
+}
+.ai-profile-group {
+    margin-block: var(--space-4);
 }

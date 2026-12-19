@@ -26,6 +26,13 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 mod common;
 use common::{run_test, shared_app};
 
+/// The tutorial's conferences, their aliases and the data the later parts load
+/// are one network-wide fixture: each test takes this alone, in either copy.
+static TUTORIAL: common::SiteLock = common::SiteLock::new("tutorial_data");
+/// The pathauto patterns the alias tests overwrite, the lock `integration_test`
+/// takes for the same setting.
+static PATHAUTO: common::SiteLock = common::SiteLock::new("pathauto_patterns");
+
 /// Parse a response body as JSON.
 async fn response_json(response: axum::response::Response) -> Value {
     let bytes = response
@@ -88,6 +95,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                             record_type: None,
                             access: None,
                             network_wide: false,
+ kinds: Vec::new(),
                             item_type: Some("conference".to_string()),
                             fields: vec![],
                             filters: vec![QueryFilter { table_alias: None,
@@ -170,6 +178,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
 #[test]
 fn test_part01_step01_health_check() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
 
         let response = app
@@ -198,6 +207,7 @@ fn test_part01_step01_health_check() {
 #[test]
 fn test_part01_step02_conference_type_in_api() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -226,6 +236,7 @@ fn test_part01_step02_conference_type_in_api() {
 #[test]
 fn test_part01_step02_conference_has_14_fields() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -282,6 +293,7 @@ fn test_part01_step02_conference_has_14_fields() {
 #[test]
 fn test_part01_step02_field_types() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -322,6 +334,7 @@ fn test_part01_step02_field_types() {
 #[test]
 fn test_part01_step02_required_fields() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -359,6 +372,7 @@ fn test_part01_step02_required_fields() {
 #[test]
 fn test_part01_step02_title_label() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -387,6 +401,7 @@ fn test_part01_step02_title_label() {
 #[test]
 fn test_part01_step03_conferences_exist() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -418,13 +433,12 @@ fn test_part01_step03_conferences_exist() {
 #[test]
 fn test_part01_step03_item_viewable_as_html() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
         // Viewing items requires "access content" permission, so authenticate
-        let cookies = app
-            .create_and_login_admin("tut_view", "tutorial-test-pw", "tut_view@test.local")
-            .await;
+        let cookies = common::owned_login(app, "tut_view", true).await.1;
 
         // Get a conference item ID
         let row: (uuid::Uuid,) =
@@ -456,6 +470,7 @@ fn test_part01_step03_item_viewable_as_html() {
 #[test]
 fn test_part01_step03_item_json_api() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -485,6 +500,7 @@ fn test_part01_step03_item_json_api() {
 #[test]
 fn test_part01_step03_items_on_live_stage() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -512,6 +528,7 @@ fn test_part01_step03_items_on_live_stage() {
 #[test]
 fn test_part01_step03_timestamps_are_unix() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -542,6 +559,7 @@ fn test_part01_step03_timestamps_are_unix() {
 #[test]
 fn test_part01_step03_online_boolean_field() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -589,6 +607,7 @@ fn test_part01_step03_online_boolean_field() {
 #[test]
 fn test_part01_step04_gather_query_exists() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -616,6 +635,7 @@ fn test_part01_step04_gather_query_exists() {
 #[test]
 fn test_part01_step04_gather_returns_conferences() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -646,6 +666,7 @@ fn test_part01_step04_gather_returns_conferences() {
 #[test]
 fn test_part01_step04_conferences_url_alias() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -720,6 +741,7 @@ fn test_part01_step04_conferences_url_alias() {
 #[test]
 fn test_part01_step04_sorted_by_start_date() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -754,6 +776,7 @@ fn test_part01_step04_sorted_by_start_date() {
 #[test]
 fn test_part01_step04_pagination_config() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -784,6 +807,7 @@ fn test_part01_step04_pagination_config() {
 #[test]
 fn test_part01_step04_empty_text_configured() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -808,6 +832,7 @@ fn test_part01_step04_empty_text_configured() {
 #[test]
 fn test_part01_step04_gather_status_filter() {
     run_test(async {
+        TUTORIAL.hold().await;
         let app = shared_app().await;
         seed_tutorial_data(app).await;
 
@@ -859,6 +884,8 @@ static STEP5_PATHAUTO_LOCK: Mutex<()> = Mutex::const_new(());
 #[test]
 fn test_part01_step05_pathauto_generates_conference_aliases() {
     run_test(async {
+        TUTORIAL.hold().await;
+        PATHAUTO.hold().await;
         common::hold_until_cleanup(STEP5_PATHAUTO_LOCK.lock().await);
         let app = shared_app().await;
         seed_tutorial_data(app).await;
@@ -958,6 +985,8 @@ fn test_part01_step05_pathauto_generates_conference_aliases() {
 #[test]
 fn test_part01_step05_aliases_resolvable_by_middleware_lookup() {
     run_test(async {
+        TUTORIAL.hold().await;
+        PATHAUTO.hold().await;
         common::hold_until_cleanup(STEP5_PATHAUTO_LOCK.lock().await);
         let app = shared_app().await;
         seed_tutorial_data(app).await;
@@ -1039,6 +1068,8 @@ fn test_part01_step05_aliases_resolvable_by_middleware_lookup() {
 #[test]
 fn test_part01_step05_regenerate_skips_already_matching_alias() {
     run_test(async {
+        TUTORIAL.hold().await;
+        PATHAUTO.hold().await;
         common::hold_until_cleanup(STEP5_PATHAUTO_LOCK.lock().await);
         let app = shared_app().await;
         seed_tutorial_data(app).await;

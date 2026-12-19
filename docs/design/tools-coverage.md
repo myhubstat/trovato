@@ -61,6 +61,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | items | POST | `/admin/content/stages/{stage}/confirm` | `admin_stage_publish::confirm_page` | allowlisted: the confirm step of a stage publish: reads the review again and saves nothing; the publish it leads to goes through stage_publish |
 | items | POST | `/admin/content/stages/{stage}/discard/{key}` | `admin_stage_publish::discard_submit` | `stage_discard` |
 | items | POST | `/admin/content/stages/{stage}/publish` | `admin_stage_publish::publish` | `stage_publish` |
+| items | POST | `/admin/content/stages/{stage}/publishes/{id}/undo` | `admin_stage_publish::undo_submit` | `undo_stage_publish` |
 | items | POST | `/admin/content/{id}/clone` | `admin_content::clone_content_submit` | `item_clone` |
 | items | POST | `/admin/content/{id}/delete` | `admin_content::delete_content` | `item_delete` |
 | items | POST | `/admin/content/{id}/edit` | `admin_content::edit_content_submit` | `item_update` |
@@ -157,6 +158,9 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/save` | `gather_admin::save_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/appearance` | `admin_appearance::appearance_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance/customise` | `admin_customise::customise_submit` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance/preview` | `admin_customise::preview` | allowlisted: theme preview: keeps unsaved settings in the session alone, changes no site data |
+| stage, workflow, configuration, appearance | POST | `/admin/appearance/use` | `admin_customise::use_theme` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/performance` | `admin_performance::handle_post` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/off` | `admin_site_plugins::turn_off` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/config/plugins/on` | `admin_site_plugins::turn_on` | pending |
@@ -175,6 +179,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | stage, workflow, configuration, appearance | POST | `/admin/proposals/{id}/reject` | `admin_proposals::reject_proposal` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/recovery` | `recovery::admin_recovery_save` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/reports/page-not-found/settings` | `admin_reports::save_page_not_found_settings` | pending |
+| stage, workflow, configuration, appearance | POST | `/admin/stage/select` | `admin::select_stage` | allowlisted: session plumbing: the stage indicator's form for which stage this session works in, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/stage/switch` | `admin::switch_stage` | allowlisted: session plumbing: which stage this session views, not site data |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/add` | `admin_stage::add_stage_submit` | pending |
 | stage, workflow, configuration, appearance | POST | `/admin/structure/stages/{id}/delete` | `admin_stage::delete_stage` | pending |

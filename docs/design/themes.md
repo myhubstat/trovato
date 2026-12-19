@@ -211,6 +211,90 @@ that follows the reader. Accessibility is a design input, not an audit:
 visible focus, a skip link, landmarks, navigation that works by keyboard and
 screen reader, and forced colours support. That is the design below.
 
+## Regions
+
+*Added by BG101.* A region is a place on the page a tile can be put. Before
+this change the kernel kept the list in three places that disagreed (the tile
+form offered five, `routes/helpers.rs` drew four, `page.html` knew four), so a
+tile placed in Content top or Content bottom was saved and never shown. The
+theme now declares its regions, and everything that needs the list asks the
+active theme.
+
+### Survey
+
+Read from each system's documentation; region names are the ones the
+documentation or the default theme uses.
+
+| System | What it offers | Taken |
+|---|---|---|
+| Olivero (a front end default theme) | `social`, `header`, `primary_menu`, `secondary_menu`, `hero`, `highlighted`, `breadcrumb`, `content_above`, `content`, `sidebar`, `content_below`, `footer_top`, `footer_bottom` | `hero`, `breadcrumb`, `content_top` and `content_bottom` (above and below), `footer_top`, `footer_bottom`, a sidebar |
+| Claro (an admin theme) | `header`, `pre_content`, `breadcrumb`, `highlighted`, `help`, `content`, `page_top`, `page_bottom`, `sidebar_first` | `breadcrumb`; `pre_content` is `content_top`; `highlighted` and `help` are the page's status messages, which Trovato draws from `messages`, not from a region |
+| WordPress block themes | Template parts `header` and `footer`; a theme may add its own parts; classic themes register widget areas (a `sidebar`, `footer-1` to `footer-4`) | `header`, `footer`, a sidebar, footer rows |
+| Ghost | No regions; fixed header and footer navigation, an announcement bar, a secondary navigation | `top_bar` (the announcement bar) |
+| Squarespace 7.1 | Announcement bar, header, footer, a sidebar for posts, a footer with several blocks | `top_bar`, `header`, `footer`, a sidebar |
+
+Every system has a header, a footer and one sidebar; the ones with a front
+page feature have a `hero`; other systems let a theme add more.
+No region most of them ship was left out: `social` is a menu tile in `header`
+or `footer`, and `highlighted` is the status messages.
+
+### The standard set
+
+Every built in theme supports all twelve. The names that exist today keep
+them, so no placement moves.
+
+| Machine name | Label | Landmark | Where |
+|---|---|---|---|
+| `top_bar` | Top bar | none | a thin strip above the header (notices, utility links) |
+| `header` | Header | banner (the page's `header`) | beside the site name and logo |
+| `navigation` | Navigation | `nav`, labelled | under the header |
+| `hero` | Hero | `section`, labelled | full width under the navigation, for a front page feature |
+| `breadcrumb` | Breadcrumb | `nav`, labelled `Breadcrumb`, `aria-current` on the last crumb | top of the main column, with the page's trail |
+| `content_top` | Content top | none | above the page content |
+| `content_bottom` | Content bottom | none | below the page content |
+| `sidebar` | Sidebar | `aside`, labelled (`complementary`) | the first sidebar |
+| `sidebar_second` | Second sidebar | `aside`, labelled | the second sidebar |
+| `footer_top` | Footer top | contentinfo (the page's `footer`) | above the footer's main row |
+| `footer` | Footer | contentinfo | the footer's main row |
+| `footer_bottom` | Footer bottom | contentinfo | small print, legal |
+
+There is one `header` element (the banner) and one `footer` (contentinfo) in
+`base.html`; the footer rows are plain boxes inside that one footer, never
+three landmarks. With neither sidebar the main column fills the width; with
+one or two they sit beside it, and below 768 px they stack after the content.
+A region with no visible tile emits no markup at all.
+
+### How a theme declares regions
+
+`theme.toml` takes `[[regions]]` tables, each with `name`, `label` and an
+optional `landmark` (`region` by default; `complementary`, `navigation`,
+`banner`, `contentinfo` or `none`). A theme inherits its base's regions
+(the stock theme's twelve, for a theme whose base is stock) and adds its own;
+a region named like an inherited one replaces its label and landmark in
+place. A name must be lowercase letters, digits and underscores.
+
+The page draws a region declared beyond the standard set after Content
+bottom (the `extra_regions` block), unless the theme's own layout empties
+that block and places it with
+`{% set region_name = "promo" %}{% include "elements/region.html" %}`.
+
+### What the kernel does
+
+- The page context carries `regions` (machine name to the tiles' HTML, left
+  out when empty) and `region_list` (the declared regions in order).
+  `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are
+  still filled for one release and go in the next (UPGRADING.md).
+- One statement, `Tile::list_active`, loads every active tile of the page's
+  stage; the page groups them by region and judges visibility as before.
+- The tile form's region select lists the active theme's regions with their
+  labels. A tile in a region the theme does not declare is kept, listed on the
+  tiles page as "Not shown by this theme", and drawn again when a theme that
+  declares the region is enabled. Switching themes never rewrites a placement.
+- Hosted: tiles stay per site (`tile.tenant_id`), and the region list is the
+  site's own theme's.
+- The stylesheet gives every region a style in light and dark; a test fails a
+  theme in the repository that lacks a standard region.
+
 ## Design principles
 
 1. **Smallest design that gives variety.** Seven themes times three palettes
@@ -794,9 +878,10 @@ Any theme with palettes takes an owner's own colours in place of them: three
 light mode colours, `page`, `text` and `accent`, each `#rrggbb`, stored as
 `custom_palette` (empty is off). The `palette` setting stays as it was, so
 turning them off returns to it, and `accent` still adjusts on top of the
-derived accent exactly as on a theme palette. What is stored is the input;
-the palette is derived wherever it is needed (`theme/derive.rs`, pure
-functions), like the adjusted accent.
+derived accent exactly as on a theme palette (the customise screen stores
+`accent` as `""` while own colours are on; see part two below). What is
+stored is the input; the palette is derived wherever it is needed
+(`theme/derive.rs`, pure functions), like the adjusted accent.
 
 A theme without palettes (stock) refuses them, as it refuses `palette`:
 its own CSS draws fixed colours (a frosted white header, a dark footer, the
@@ -1411,7 +1496,8 @@ and "Customise" and "Use this theme" buttons.
   A control change announces nothing by itself, except through one
   `role="status"` region, present and empty (never hidden) from page load,
   which receives the sentence when the kernel changed the owner's choice (an
-  adjusted accent, code switched to the system monospace) and the outcome of
+  adjusted accent, own colours moved or refused, code switched to the system
+  monospace) and the outcome of
   Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
   separate toggle button with `aria-pressed`. The preview frame has a title
   ("Preview of your site with unsaved changes").
@@ -1455,7 +1541,7 @@ and "Customise" and "Use this theme" buttons.
 - The preview page carries no inline style.
 - **The one frame override.** Only the `GET /_theme/preview` handler may send
   `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`. It does so by
-  inserting a response *extension* (`FramePolicy::SameOrigin`, a struct with a
+  inserting a response *extension* (`FramePolicy::same_origin()`, a struct with a
   private field and a `pub(crate)` constructor in `security_headers.rs`; a
   layer that rebuilds the response drops it and so fails safe to `DENY`, and
   the route test runs through the full router stack), not a header, so no
@@ -2338,7 +2424,7 @@ assertion is shown failing in the pull request, then restored).
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
 | (j) | Upload ownership: before BG4e merges, an upload setting written on any site but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another site (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own site's host and 404 on another site's host; a replaced logo stops being served. |
-| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
+| (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, own colours moved or refused, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
 | (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
 
@@ -3433,3 +3519,207 @@ on for every theme with palettes.
   were checked by eye and with axe).
 - **Not built here (BG87b):** the "Your own colours" control on the
   customise screen and its preview.
+
+## Part (k), first half: what this run built
+
+The gallery and the Colours group of the customise screen, for a site's
+owner. The Type, Layout and Header and images groups (BG27kb) and the live
+preview (part (l)) are not built: this screen saves, and Discard returns the
+controls to the saved values.
+
+- **Who may use the screens.** A network administrator (`administer
+  themes`) or a member holding the `owner` role on the request's site
+  (`admin_customise::require_themer`), checked on every route; anyone else
+  is refused. `administer themes` is a network only permission, so an owner
+  never holds it: the check is the role, and no permission was added. The
+  writer is `Writer::NetworkAdmin` or `Writer::SiteRole` to match, so the
+  site role allowlist (`SITE_ROLE_KEYS` and its prefix) still decides what
+  an owner may store.
+- **One write path.** "Use this theme", Save, Save and use this theme and
+  Reset are each `choice::write` (`theme_default`, `theme_settings.<theme>`),
+  so the screen stores exactly what `ThemeSettings::validate` returns. A save
+  sends the settings already stored with the screen's three options (scheme,
+  palette, accent) replaced, so what the screen does not own is kept. Reset
+  writes `{}`: every option back to the theme's default.
+- **The gallery** (`/admin/appearance`) lists `choice::available_stored`:
+  `themes_offered` plus the site's own `themes_extra`, never another site's
+  `extra_only` theme, and the same list guards the customise routes and the
+  screenshots (`/admin/appearance/<theme>/screenshot`, `?mode=dark` for the
+  dark one). A card shows both screenshots, the name, the `for` line, "Loads
+  N KB of fonts" when the defaults load more than the default budget
+  (`font_kb` of the defaults), Customise and Use this theme. A network
+  administrator also keeps the default and administration theme form, and
+  the cards of themes that failed to load.
+- **The Colours group.** Palettes are radio buttons whose label is the
+  palette's name, with a swatch of its page, surface, text and accent in both
+  modes drawn as SVG (a presentation attribute, so no inline style). The
+  accent is a radio group of up to three suggestions (the palette's own,
+  stored as `""`, and other palettes' accents in the mode the scheme shows)
+  and "Your own colour" with a colour input; each always carries its hex and
+  its plain name (`theme/colour_name.rs`, 32 names, nearest by OKLab distance,
+  each passed through `t()`). When `accent::adjust` moves the accent, the
+  asked colour and the shown one sit side by side with their hex values and
+  one sentence; when no lightness is readable the sentence says the palette's
+  own accent is used. The scheme is Device, Light or Dark.
+- **Action bar.** Sticky, with `scroll-padding-bottom` on the root: Save (or
+  "Save and use this theme" beside "Save for later" when the theme is not the
+  site's own), Discard and "Reset to theme defaults", which opens a
+  confirmation (a second form, so Enter in the controls never resets).
+- **The status region.** One `role="status"` element, empty on load. The
+  outcome of a post arrives as a redirect key (`said=saved|used|discarded|
+  reset`, mapped to fixed sentences, never echoed) which `customise.js` puts
+  in the region; without the script a `<noscript>` paragraph shows it. A
+  change of palette, scheme or accent fetches `/admin/appearance/customise/
+  accent`, an HTML fragment rendered from the same template as the page, and
+  the region receives only the sentences it holds, so an unadjusted choice
+  clears it. The script creates no live region and calls no `alert`.
+- **Tests.** `theme_gallery_test` (the offered list, Use this theme, a save
+  equal to what `validate` returns, Save and use, Reset and Discard, another
+  site's owner refused, CSRF on every post, the one status region and the
+  script's guard); `colour_name` unit tests; the `Theme accessibility` job's
+  `owner-screens.spec.mjs` signs in as the family journal's owner and runs
+  axe, reflow, focus, forced colours and text spacing on both screens in both
+  modes at 390 and 1440, then a keyboard run.
+
+## Owner palettes, part two: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences: Foglio is still the
+only shipped theme with palettes, so the second theme in the screenshots is
+the `harbour` test fixture (Lakeside's `base.html`); `theme::derive` returns
+its sentences in `Derived::moved` without saying which colour each is for,
+so the screen pairs colours by comparing hex values and lists the sentences
+after the pairs.
+
+- **The control.** In the Colours group, after the palette swatches,
+  "Colours from" is a radio pair, "The theme's palettes" or "Your own
+  colours". The second shows three colour inputs, Page, Text and Accent,
+  each labelled with its plain colour name and hex in text, prefilled from
+  the chosen palette's light tokens. The show and hide is CSS (`:has()` on
+  the checked radio), so it works without the script. While own colours are
+  on, the accent group is hidden and a save stores `accent` as `""`: own
+  colours carry their own accent, and another on top would hide it.
+- **One write path.** A save sends `custom_palette` (the three colours, or
+  `""` for the theme's palettes) with the screen's other options through
+  `choice::write`, so what is stored is what `ThemeSettings::validate`
+  returns. "The theme's palettes" and Save clears it; `palette` was kept, so
+  the palette the owner had returns. Discard and Reset are unchanged.
+- **Adjusted and refused.** The accent fragment
+  (`/admin/appearance/customise/accent`) also renders the own colours: for
+  each colour `derive` moved, the asked and the used colour side by side in
+  the accent comparison's markup, then `derive`'s sentences, which the
+  script puts in the one status region as it does an adjusted accent. A set
+  `derive` refuses shows the reason there. A save `choice::write` refuses
+  redraws the screen with the colours as posted and "Nothing was saved."
+  and the reason in the status region (422); nothing is written.
+- **Tests.** `theme_gallery_test`: own colours stored as `validate` returns
+  them; an adjusted set shows both colours and the sentence before saving; a
+  refused set keeps the saved value and shows the reason; switching back
+  clears them; another site's owner is refused and CSRF is required on the
+  new fields and the fragment. The `Theme accessibility` job's
+  `owner-screens.spec.mjs` runs its checks with own colours on, both modes,
+  390 and 1440, and a keyboard run that chooses own colours, enters a pink
+  page the kernel lightens (asserting the sentence), saves and switches back.
+- **Screenshots** (`docs/images/bg87b/own-colours.png`): the Colours group
+  with own colours at 390 and 1440 in both modes, one adjusted set, and the
+  family demo's front page after saving on Foglio and on `harbour`, light
+  and dark, with a labelled tile in each of the twelve standard regions.
+- **Focus not covered.** The action bar wraps to three rows at 390, taller
+  than the 6rem of `scroll-padding-bottom` it had, so the job found a focused
+  scheme radio under it; the padding is now 11rem.
+- **Seen, not changed here.** The top bar and hero bands draw
+  `--hero-fill`, a fixed dark fill the compiler keeps in both modes for the
+  hero lens, so they stay dark on every palette and on own colours (the
+  tiles inside them take the owner's surfaces). `harbour` links stock's
+  sheet and so keeps stock's dark footer gradient. Neither is a palette
+  colour.
+
+## Part (l), first half: what this run built
+
+**Facts rechecked on `origin/main` at `dbbc0b75` (2026-12-18).** As the
+sections above describe them, with these differences from the task: the
+owner check the customise screens use, `admin_customise::require_themer`,
+also admits a network administrator, so "owner" here means either; the
+session layer covers `/_theme/`, so the preview routes read the session
+without a new layer, while the session index and required action layers
+skipped the whole prefix and now skip only the hashed sheets
+(`theme_sheet::is_public_sheet_path`): a preview is an owner's page, so a
+revoked session is ended there and a password change that is owed blocks it; and BG101's
+regions are on `main`, so a render's regions come from its theme. Merged
+with `0e99f5e5` (BG87b): a preview carries own colours too, as Save does.
+
+- **`POST /admin/appearance/preview`** (`routes::admin_customise`): the
+  customise form's fields (`theme`, `palette`, `accent`, `accent_custom`,
+  `scheme`, `colours` and the three own colours), the token in `X-CSRF-Token` (`require_csrf_header`: spent like
+  any other, and the answer carries the next one for the following preview
+  or the Save), from a network administrator or the request site's
+  owner. The theme must be in the site's
+  `available_stored` list (another site's `extra_only` theme is 404, as on
+  every customise route), and the settings are what a save would store: the
+  saved ones with the screen's options replaced (`Wanted::values`,
+  shared with Save), checked by `choice::check_settings`, the offered and
+  installed check and `ThemeSettings::validate` that `choice::write` now
+  calls too. The result goes to the session under `theme_preview.<tenant>`
+  as `{ "theme", "settings" }`, the settings as `to_stored` writes them, and
+  the answer is 204. Nothing is written to `site_config`. Save, Save and use
+  this theme, Discard and Reset each remove the key; logout flushes the
+  session.
+- **`GET /_theme/preview`** and **`GET /_theme/preview.css`**
+  (`routes::theme_sheet`, routed before `/_theme/{name}`): the requester
+  must pass the same check for the host's site (the render scope's tenant,
+  as the hashed sheet uses), so anonymous, another site's owner and a
+  session from another host get 403. A `path` in the page's query is 404
+  until `?path=` is built, and so is the page reached as the configured
+  front page, so `/` falls back to the stock front page and is never
+  framed. The previewed theme is the session's
+  value read back through `ThemeSettings::read`, or the site's saved theme
+  when there is none. The stylesheet is `compile()` of it on every request,
+  `Cache-Control: no-store, private`, and never enters the memory cache; the
+  public `/_theme/{sha256}.css` answers only from the map, so the hash of a
+  preview's bytes gets the site's own sheet as `private`.
+- **The page.** The stock front page handler's body is
+  `front::render_front_page`; the preview calls it inside
+  `theme::in_preview`, a task local holding the previewed `SiteTheme`.
+  Every lookup a front end render makes of its site's theme (the template
+  set, settings, body classes, front page listing, stylesheets and regions)
+  goes through `engine::with_site`, which answers with the preview's entry
+  inside that scope and the map's otherwise, and `site_sheet_url` links
+  `/_theme/preview.css` there. So the preview is drawn by the same page path
+  and tiles as `/`, and a tile in a region the previewed theme does not
+  declare is left out and kept, as a theme switch does. The response carries
+  `no-store, private`, which the page and edge caches never store, and no
+  inline style.
+- **The one frame override** is as designed: `FramePolicy` in
+  `security_headers.rs`, a private field and the `pub(crate)` constructor
+  `FramePolicy::same_origin()`, called once, by `preview_page`.
+  `inject_security_headers` removes it from the response's extensions and
+  passes it to `apply`, which then sends `SAMEORIGIN` and the second policy
+  `SecurityHeaders::from_lookup` builds once by replacing
+  `frame-ancestors 'none'` with `'self'` in the assembled policy, report URI
+  and report only mode kept. A response that is not a success is never framed,
+  so an error page that replaces a failed preview keeps `DENY`. Every other
+  response's headers are unchanged; a unit test checks that the preview page
+  is the one caller of `FramePolicy::same_origin()`.
+- **Not built here (BG27lb):** `?path=`, link rewriting in the preview, and
+  the frame on the customise screen. A site whose `site_front_page` names a
+  path previews the stock front page (its promoted items) until then. The
+  preview renders in the site's default language, since `/_theme/` is
+  outside language negotiation.
+- **Tests** (`tests/theme_gallery_test.rs`, whose app now loads
+  `bg101_themes` too): a preview checked like a save and kept only in the
+  session, with its sheet never on the public URL nor in the memory cache;
+  both preview routes refused to anonymous and to another site's owner; the
+  preview page as the front page in the unsaved theme, its regions the
+  previewed theme's, with `SAMEORIGIN` and `frame-ancestors 'self'`; every
+  route the source registers, requested with an owner session that holds a
+  preview, sending `DENY` and `frame-ancestors 'none'`
+  (`route_walk::registered_routes`, the walk `permission_route_walk_test`
+  already used, now in `tests/common/route_walk.rs`); Save, Discard and logout ending the
+  preview; and the preview post in the cross site and CSRF tests. The
+  `security_headers.rs` unit tests cover the override, a route set
+  `X-Frame-Options: SAMEORIGIN` overwritten with `DENY`, and report only mode
+  keeping the report URI. Further tests: `?path=` refused, the preview
+  configured as the front page leaving `/` unframed, and a session whose
+  index entry is gone ended on its next preview request; logout is checked
+  with the signed out session's own cookie. `theme_sheet_test` no longer expects
+  `/_theme/preview.css` to be 404.

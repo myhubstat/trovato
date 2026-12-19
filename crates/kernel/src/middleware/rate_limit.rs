@@ -233,20 +233,24 @@ pub struct RateLimitConfig {
 /// Who a rate-limit check is counting, for choosing the count.
 #[derive(Debug, Clone, Copy)]
 pub enum RateLimitCaller<'a> {
-    /// A request that presents no credential: the `anonymous user` role's count.
+    /// A request that presents no credential: the `anonymous` role's count.
     Anonymous,
     /// A request that presents a session user or a `Bearer` header, counted per
     /// client IP before authentication has said whose it is: the most generous
     /// count the bucket has for anyone.
     PresentsCredential,
-    /// An authenticated user holding these roles (by name): the most generous of
+    /// An authenticated user holding these roles (by machine name): the most generous of
     /// their roles' counts.
     User(&'a [String]),
 }
 
 /// A site's own request and write budgets, each a count a minute (BG66a),
-/// as the operator set them with `trovato site limits`. `None` is the install
-/// wide default, [`RateLimitConfig::site`] or [`RateLimitConfig::site_writes`].
+/// and its share of the redirect and alias caches, a percentage (BG66c), as
+/// the operator set them with `trovato site limits`. `None` is the install
+/// wide default: [`RateLimitConfig::site`], [`RateLimitConfig::site_writes`]
+/// or the install wide share
+/// ([`crate::cache::site_share::SHARE_CONFIG_KEY`]). The network's own
+/// tenant has only a share.
 ///
 /// Stored in the site's `tenant.data` under [`SiteRateLimits::DATA_KEY`] and
 /// loaded with the tenant directory
@@ -260,15 +264,19 @@ pub struct SiteRateLimits {
     /// Writes a minute; `None` for the install wide default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<u32>,
+    /// The site's share of each of the redirect and alias caches, a
+    /// percentage from 1 to 100; `None` for the install wide share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_share: Option<u8>,
 }
 
 impl SiteRateLimits {
     /// The key of `tenant.data` the budgets are stored under.
     pub const DATA_KEY: &'static str = "rate_limit";
 
-    /// Whether both budgets are the install wide default.
+    /// Whether the budgets and the share are all the install wide default.
     pub fn is_default(&self) -> bool {
-        self.requests.is_none() && self.writes.is_none()
+        self.requests.is_none() && self.writes.is_none() && self.cache_share.is_none()
     }
 }
 
@@ -287,23 +295,12 @@ pub struct SiteBudget {
     pub is_write: bool,
 }
 
-/// The key a role is configured under: its name, lower-cased, with every run of
-/// characters other than an ASCII letter or digit replaced by one underscore,
-/// and none at either end. `anonymous user` is `anonymous_user`, `Site editor`
-/// is `site_editor`.
-pub fn role_key(role_name: &str) -> String {
-    let mut key = String::with_capacity(role_name.len());
-    for c in role_name.chars() {
-        if c.is_ascii_alphanumeric() {
-            key.push(c.to_ascii_lowercase());
-        } else if !key.is_empty() && !key.ends_with('_') {
-            key.push('_');
-        }
-    }
-    while key.ends_with('_') {
-        key.pop();
-    }
-    key
+/// The key a role is configured under: its machine name, which is already
+/// lowercase letters, digits and underscores, so only the case of an
+/// environment variable name and stray spaces are folded away. Two machine
+/// names never share a key (`editor` and `editor_` are different roles).
+pub fn role_key(machine_name: &str) -> String {
+    machine_name.trim().to_ascii_lowercase()
 }
 
 /// The environment variable that overrides `bucket`'s count for `role`
@@ -540,9 +537,9 @@ impl RateLimitConfig {
     /// open-ended: the roles a site has are its own. A key whose bucket is not in
     /// [`BUCKETS`], or whose value is not a count of at least 1, is ignored with a
     /// warning. A key naming a role nobody holds is harmless: it matches no
-    /// request. The role half is normalized through [`role_key`], so
-    /// `rate_limit.api.Site Editor` and `rate_limit.api.site_editor` are the same
-    /// key.
+    /// request. The role half is a machine name, folded to lower case by
+    /// [`role_key`], so `TROVATO_RATE_LIMIT_API__SITE_EDITOR` and
+    /// `rate_limit.api.site_editor` are the same key.
     pub fn apply_role_overrides(&mut self, env: &[(String, String)], config: &[(String, String)]) {
         let config_entries = config.iter().filter_map(|(key, raw)| {
             let rest = key.strip_prefix("rate_limit.")?;
@@ -563,8 +560,11 @@ impl RateLimitConfig {
                 continue;
             }
             let role = role_key(role);
-            if role.is_empty() {
-                warn!(source = %source, "rate limit override names no role, ignoring it");
+            if !crate::models::role::is_valid_machine_name(&role) {
+                warn!(
+                    source = %source,
+                    "rate limit override does not name a role by machine name, ignoring it"
+                );
                 continue;
             }
             match raw.trim().parse::<u32>() {
@@ -597,7 +597,7 @@ impl RateLimitConfig {
 
     /// The count `caller` gets in `bucket`. The one place a count is chosen.
     ///
-    /// - [`RateLimitCaller::Anonymous`]: the `anonymous user` role's count, or
+    /// - [`RateLimitCaller::Anonymous`]: the `anonymous` role's count, or
     ///   the bucket default.
     /// - [`RateLimitCaller::User`]: the most generous count among the user's
     ///   roles, or the bucket default if none of them has one. No role, the
@@ -621,7 +621,7 @@ impl RateLimitConfig {
         match caller {
             RateLimitCaller::Anonymous => by_role
                 .get(&role_key(
-                    crate::models::role::well_known::ANONYMOUS_ROLE_NAME,
+                    crate::models::role::well_known::ANONYMOUS_MACHINE_NAME,
                 ))
                 .copied()
                 .unwrap_or(default),
@@ -638,6 +638,45 @@ impl RateLimitConfig {
                 .max(default),
         }
     }
+}
+
+/// What [`RateLimiter::check_outcome`] decided, and which bucket refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checked {
+    /// Admitted (or a counter could not be read, which admits).
+    Admitted,
+    /// The client's own bucket (per IP, or per credential presented) refused
+    /// it; `limit` is that bucket's count.
+    Client {
+        /// Seconds until the bucket's window ends.
+        retry_after: u64,
+        /// The count the client had.
+        limit: u32,
+    },
+    /// The site's request budget refused it.
+    Site {
+        /// Seconds until the budget's window ends.
+        retry_after: u64,
+    },
+    /// The site's write budget refused it.
+    SiteWrites {
+        /// Seconds until the budget's window ends.
+        retry_after: u64,
+    },
+}
+
+/// The site a limit event on this request counts for (BG66c): the request's
+/// tenant in `host` mode, a site's own or, on the network host, the
+/// network's. `None` in `default` and `header` mode, where a single site
+/// counts no event.
+pub fn limit_event_site(
+    resolution: crate::middleware::TenantResolution,
+    scope: Option<crate::tenant_scope::Scope>,
+) -> Option<uuid::Uuid> {
+    if resolution != crate::middleware::TenantResolution::Host {
+        return None;
+    }
+    scope.map(|scope| scope.tenant)
 }
 
 /// Rate limiter using Redis for distributed counting.
@@ -769,10 +808,30 @@ impl RateLimiter {
         caller: RateLimitCaller<'_>,
         site: Option<SiteBudget>,
     ) -> Result<(), u64> {
-        let Some(site) = site else {
-            return self.check_as(category, identifier, caller).await;
-        };
+        match self.check_outcome(category, identifier, caller, site).await {
+            Checked::Admitted => Ok(()),
+            Checked::Client { retry_after, .. }
+            | Checked::Site { retry_after }
+            | Checked::SiteWrites { retry_after } => Err(retry_after),
+        }
+    }
+
+    /// [`RateLimiter::check_as_on_site`], saying which bucket refused: what
+    /// [`check_rate_limit`] counts a limit event by (BG66c).
+    pub async fn check_outcome(
+        &self,
+        category: &str,
+        identifier: &str,
+        caller: RateLimitCaller<'_>,
+        site: Option<SiteBudget>,
+    ) -> Checked {
         let limit = self.config.count_for(category, caller);
+        let Some(site) = site else {
+            return match self.check_at(category, identifier, limit).await {
+                Ok(()) => Checked::Admitted,
+                Err(retry_after) => Checked::Client { retry_after, limit },
+            };
+        };
         let (_, window) = self.get_limit(category);
         let (_, site_window) = self.config.site;
         let (_, writes_window) = self.config.site_writes;
@@ -799,23 +858,22 @@ impl RateLimiter {
         }
         .await;
         match refused {
-            Ok(0) => Ok(()),
-            Ok(1) => Err(window.as_secs()),
-            Ok(by) => {
-                debug!(
-                    site = %site.site,
-                    bucket = if by == 2 { "site" } else { "site_writes" },
-                    "site budget exceeded"
-                );
-                Err(if by == 2 {
-                    site_window.as_secs()
-                } else {
-                    writes_window.as_secs()
-                })
-            }
+            Ok(0) => Checked::Admitted,
+            Ok(1) => Checked::Client {
+                retry_after: window.as_secs(),
+                limit,
+            },
+            // No log line per refusal: the caller counts it as a limit event,
+            // whose warning is written once per site and kind a window.
+            Ok(2) => Checked::Site {
+                retry_after: site_window.as_secs(),
+            },
+            Ok(_) => Checked::SiteWrites {
+                retry_after: writes_window.as_secs(),
+            },
             Err(e) => {
                 warn!(error = %e, "rate limit check failed, allowing request");
-                Ok(())
+                Checked::Admitted
             }
         }
     }
@@ -1145,7 +1203,7 @@ pub fn rate_limit_response(retry_after: u64) -> Response {
 /// know whose a credential is; it knows only whether one is presented:
 ///
 /// - **No credential** (no session user, no `Authorization: Bearer`): counted
-///   per client IP at the `anonymous user` role's count. This is the whole of
+///   per client IP at the `anonymous` role's count. This is the whole of
 ///   an anonymous client's limit.
 /// - **A credential**: counted per client IP, in a budget of its own, at the
 ///   most generous count the bucket gives anyone. It never refuses what the
@@ -1195,7 +1253,7 @@ pub async fn check_rate_limit(
     let checked = if credentialed {
         state
             .rate_limiter()
-            .check_as_on_site(
+            .check_outcome(
                 category,
                 &format!("credential:{client_id}"),
                 RateLimitCaller::PresentsCredential,
@@ -1205,15 +1263,42 @@ pub async fn check_rate_limit(
     } else {
         state
             .rate_limiter()
-            .check_as_on_site(category, &client_id, RateLimitCaller::Anonymous, site)
+            .check_outcome(category, &client_id, RateLimitCaller::Anonymous, site)
             .await
     };
 
-    match checked {
-        Ok(()) => next.run(request).await,
-        Err(retry_after) => {
-            crate::routes::api_search::rate_limited_response(request, retry_after).await
+    let retry_after = match checked {
+        Checked::Admitted => return next.run(request).await,
+        Checked::Client { retry_after, .. }
+        | Checked::Site { retry_after }
+        | Checked::SiteWrites { retry_after } => retry_after,
+    };
+    count_limit_event(&state, checked, site);
+    crate::routes::api_search::rate_limited_response(request, retry_after).await
+}
+
+/// Count a refusal as a limit event of the request's site (BG66c): one
+/// atomic add, nothing on a single site. A site budget's refusal counts for
+/// its site; the client's bucket's for the site whose host it was on, the
+/// network's own on the network host.
+fn count_limit_event(state: &AppState, checked: Checked, site: Option<SiteBudget>) {
+    use crate::services::limit_events::{LimitKind, installed};
+    match (checked, site) {
+        (Checked::Site { .. }, Some(budget)) => {
+            installed().record(budget.site, LimitKind::Requests, u64::from(budget.requests));
         }
+        (Checked::SiteWrites { .. }, Some(budget)) => {
+            installed().record(budget.site, LimitKind::Writes, u64::from(budget.writes));
+        }
+        (Checked::Client { limit, .. }, _) => {
+            if let Some(on) = limit_event_site(
+                state.runtime().tenant_resolution,
+                crate::tenant_scope::current(),
+            ) {
+                installed().record(on, LimitKind::Ip, u64::from(limit));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2037,20 +2122,13 @@ mod tests {
     }
 
     #[test]
-    fn a_role_key_is_its_name_lower_cased_with_underscores() {
-        assert_eq!(role_key("anonymous user"), "anonymous_user");
-        assert_eq!(role_key("Site Editor"), "site_editor");
-        assert_eq!(role_key("  api -- client "), "api_client");
-        assert_eq!(role_key("editor"), "editor");
-        assert_eq!(role_key("!!!"), "");
-        assert_eq!(
-            role_env_key("api", "anonymous_user"),
-            "TROVATO_RATE_LIMIT_API__ANONYMOUS_USER"
-        );
-        assert_eq!(
-            role_config_key("api", "anonymous_user"),
-            "rate_limit.api.anonymous_user"
-        );
+    fn a_role_key_is_its_machine_name_and_distinct_names_stay_distinct() {
+        assert_eq!(role_key("anonymous"), "anonymous");
+        assert_eq!(role_key("SITE_EDITOR"), "site_editor");
+        assert_eq!(role_key(" editor "), "editor");
+        assert_ne!(role_key("editor"), role_key("editor_"));
+        assert_ne!(role_key("editor_team"), role_key("editor__team"));
+        assert_eq!(role_key("   "), "");
     }
 
     /// The example the docs give: 60 a minute anonymous, 300 authenticated.
@@ -2060,16 +2138,13 @@ mod tests {
         config.apply_role_overrides(
             &[],
             &pairs(&[
-                ("rate_limit.api.anonymous_user", "60"),
-                ("rate_limit.api.authenticated_user", "300"),
+                ("rate_limit.api.anonymous", "60"),
+                ("rate_limit.api.authenticated", "300"),
             ]),
         );
         assert_eq!(config.count_for("api", RateLimitCaller::Anonymous), 60);
         assert_eq!(
-            config.count_for(
-                "api",
-                RateLimitCaller::User(&roles(&["authenticated user"]))
-            ),
+            config.count_for("api", RateLimitCaller::User(&roles(&["authenticated"]))),
             300
         );
         assert_eq!(
@@ -2090,16 +2165,16 @@ mod tests {
                 ("rate_limit.api.reviewer", "40"),
             ]),
         );
-        let both = roles(&["reviewer", "editor", "authenticated user"]);
+        let both = roles(&["reviewer", "editor", "authenticated"]);
         assert_eq!(config.count_for("api", RateLimitCaller::User(&both)), 150);
         // A single configured role applies even below the default: the role
         // count replaces the default for its holders.
-        let reviewer = roles(&["reviewer", "authenticated user"]);
+        let reviewer = roles(&["reviewer", "authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&reviewer)),
             40
         );
-        let neither = roles(&["authenticated user"]);
+        let neither = roles(&["authenticated"]);
         assert_eq!(
             config.count_for("api", RateLimitCaller::User(&neither)),
             100
@@ -2128,7 +2203,7 @@ mod tests {
     fn a_bucket_with_an_underscore_reads_from_the_environment() {
         let mut config = RateLimitConfig::default();
         config.apply_role_overrides(
-            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS_USER", "2")]),
+            &pairs(&[("TROVATO_RATE_LIMIT_VERIFY_EMAIL__ANONYMOUS", "2")]),
             &[],
         );
         assert_eq!(
@@ -2160,7 +2235,7 @@ mod tests {
     #[test]
     fn an_unknown_bucket_is_counted_as_api() {
         let mut config = RateLimitConfig::default();
-        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous_user", "60")]));
+        config.apply_role_overrides(&[], &pairs(&[("rate_limit.api.anonymous", "60")]));
         assert_eq!(config.count_for("nope", RateLimitCaller::Anonymous), 60);
     }
 }

@@ -36,7 +36,8 @@ use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::middleware::SiteRateLimits;
 use crate::models::role::is_network_only;
 use crate::models::role::well_known::{
-    ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_NAME,
+    ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
+    AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_LABEL,
 };
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 
@@ -47,6 +48,10 @@ pub const OWNER: &str = "owner";
 pub const AUTHOR: &str = "author";
 /// The site role that moderates comments.
 pub const MODERATOR: &str = "moderator";
+/// The site role its `system` service account acts with: what the site's
+/// background work may do there. Seeded by the database with the site, edited
+/// like any role, and assigned to nobody.
+pub const SYSTEM: &str = "system";
 
 /// What [`OWNER`] holds on its site.
 pub const OWNER_PERMISSIONS: &[&str] = &[
@@ -87,6 +92,7 @@ pub const OWNER_PERMISSIONS: &[&str] = &[
     "administer site item types",
     "administer site gathers",
     "administer site text formats",
+    "administer site group types",
     "administer site plugins",
     "use filtered_html",
     "use page builder",
@@ -120,10 +126,10 @@ pub const MODERATOR_PERMISSIONS: &[&str] = &[
 
 /// The site role a visitor who is not signed in holds on the site's own
 /// host, in place of the network's `anonymous user` there.
-pub const ANONYMOUS: &str = ANONYMOUS_ROLE_NAME;
+pub const ANONYMOUS: &str = ANONYMOUS_MACHINE_NAME;
 /// The site role every signed in account holds on the site's own host, in
 /// place of the network's `authenticated user` there.
-pub const AUTHENTICATED: &str = AUTHENTICATED_ROLE_NAME;
+pub const AUTHENTICATED: &str = AUTHENTICATED_MACHINE_NAME;
 
 /// A site's two implicit roles, each with the network role it is seeded
 /// from (by the database, when the site is inserted): held by everyone the
@@ -149,20 +155,34 @@ pub const SEEDED_ROLES: &[(&str, &[&str])] = &[
 /// A site role's storage key in `roles.name`, which is unique network wide
 /// (every plugin migration's `ON CONFLICT (name)` names that key): the role's
 /// name on its site, then `@` and the site's id. The name the role is known
-/// by, on its site and to group types, is `roles.local_name`.
+/// by, on its site and to group types, is `roles.machine_name`.
+///
+/// A site's two implicit roles keep the storage key the database seeds them
+/// under (`anonymous user@<site>`), whatever their label is now, so seeding and
+/// this function find the same row.
 fn storage_name(tenant: Uuid, name: &str) -> String {
-    format!("{name}@{tenant}")
+    format!("{}@{tenant}", implicit_label(name).unwrap_or(name))
 }
 
-/// A role name a site may use: what a role name is anywhere (not empty, no
-/// longer than the column), and no `@`, which the storage key reserves.
-fn validate_role_name(name: &str) -> Result<()> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed != name {
-        bail!("a role name may not be empty or start or end with a space");
+/// The label a site's implicit role starts with, `None` for any other role.
+fn implicit_label(machine_name: &str) -> Option<&'static str> {
+    match machine_name {
+        ANONYMOUS => Some(ANONYMOUS_ROLE_LABEL),
+        AUTHENTICATED => Some(AUTHENTICATED_ROLE_LABEL),
+        _ => None,
     }
-    if name.len() > 200 || name.contains('@') {
-        bail!("a site role name is at most 200 bytes and has no `@`");
+}
+
+/// A role name a site may use: the role's machine name, which names it for
+/// good on this site (the same shape as a network role's) and so cannot hold
+/// the `@` the storage key reserves. Its label starts as the same text.
+fn validate_role_name(name: &str) -> Result<()> {
+    if !crate::models::role::is_valid_machine_name(name) {
+        bail!(
+            "a site role's name is its machine name: lowercase letters, digits and \
+             underscores, at most {} long",
+            crate::models::role::MACHINE_NAME_MAX
+        );
     }
     Ok(())
 }
@@ -236,17 +256,38 @@ async fn create_role_counted_in(
     validate_role_name(name)?;
     refuse_network_only(tenant, permissions)?;
     refuse_renamed(permissions)?;
+    // A role of the site with this machine name is the role meant, whatever
+    // its storage key is (a migrated site role keeps the key it was created
+    // under): its permissions are added to rather than a second one made.
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
+            .bind(tenant)
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to look for the site role")?;
+    if let Some(id) = existing {
+        let mut added = 0;
+        for permission in permissions {
+            if crate::models::Role::add_permission(&mut *conn, id, permission).await? {
+                added += 1;
+            }
+        }
+        return Ok(RoleGrantsAdded { id, added });
+    }
     // An existing row of the storage name is this site's role only when it
     // belongs to this site: a network role that happens to hold the name is
     // never updated, so it can never be given the site role's permissions.
     let id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4) \
+        "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
          WHERE roles.tenant_id = EXCLUDED.tenant_id RETURNING id",
     )
     .bind(Uuid::now_v7())
     .bind(storage_name(tenant, name))
     .bind(tenant)
+    .bind(implicit_label(name).unwrap_or(name))
     .bind(name)
     .fetch_optional(&mut *conn)
     .await
@@ -324,7 +365,7 @@ pub async fn add_role_counted(
 /// [`list_role_grants`] shows them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RoleGrants {
-    /// The role's name on the site.
+    /// The role's machine name on the site.
     pub role: String,
     /// Its permissions, sorted by byte order.
     pub permissions: Vec<String>,
@@ -343,10 +384,10 @@ pub async fn list_role_grants(
 ) -> Result<Vec<RoleGrants>> {
     let tenant = find_site(pool, machine_name).await?;
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT r.local_name, p.permission FROM roles r \
+        "SELECT r.machine_name, p.permission FROM roles r \
          LEFT JOIN role_permissions p ON p.role_id = r.id \
-         WHERE r.tenant_id = $1 AND r.local_name IS NOT NULL \
-           AND ($2::text IS NULL OR r.local_name = $2)",
+         WHERE r.tenant_id = $1 AND r.machine_name IS NOT NULL \
+           AND ($2::text IS NULL OR r.machine_name = $2)",
     )
     .bind(tenant.id)
     .bind(role)
@@ -383,6 +424,8 @@ fn kept_role(name: &str) -> Option<&'static str> {
         Some("every site has it from its creation, and site creation and membership name it")
     } else if is_implicit(name) {
         Some("every site has it: it is what visitors and signed in accounts hold on the site")
+    } else if name == SYSTEM {
+        Some("it is what the site's background work holds, through the site's `system` account")
     } else {
         None
     }
@@ -402,7 +445,7 @@ pub async fn delete_role(pool: &PgPool, machine_name: &str, name: &str) -> Resul
     }
     let tenant = find_site(pool, machine_name).await?;
     // Its grants and assignments go by the foreign keys' cascade.
-    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND local_name = $2")
+    let deleted = sqlx::query("DELETE FROM roles WHERE tenant_id = $1 AND machine_name = $2")
         .bind(tenant.id)
         .bind(name)
         .execute(pool)
@@ -455,7 +498,7 @@ pub async fn remove_permissions(
 /// network role is never assigned on a site: it is the network's, assigned
 /// network wide.
 async fn role_on_site(pool: &PgPool, tenant: Uuid, name: &str) -> Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+    sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
         .bind(tenant)
         .bind(name)
         .fetch_optional(pool)
@@ -486,6 +529,9 @@ pub async fn add_member(
     if let Some(role) = roles.iter().find(|r| is_implicit(r)) {
         bail!("{role:?} is held by everyone it names on the site and is assigned to nobody");
     }
+    if roles.contains(&SYSTEM) {
+        bail!("{SYSTEM:?} is what the site's background work holds and is assigned to nobody");
+    }
     let tenant = find_site(pool, machine_name).await?;
     let mut role_ids = Vec::with_capacity(roles.len());
     for role in roles {
@@ -500,7 +546,7 @@ pub async fn add_member(
     // writes use this one id, so a rename meanwhile cannot split them.
     let account: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM users \
-         WHERE id <> '00000000-0000-0000-0000-000000000000' AND tenant_id = $2 \
+         WHERE service_kind IS NULL AND tenant_id = $2 \
            AND (LOWER(name) = LOWER($1) OR (TRIM($1) <> '' AND LOWER(mail) = LOWER($1))) \
          ORDER BY (LOWER(name) = LOWER($1)) DESC LIMIT 1 FOR SHARE",
     )
@@ -577,13 +623,13 @@ pub struct Member {
 pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
     let rows = sqlx::query_as::<_, (Uuid, String, String, Option<Vec<String>>)>(
         "SELECT u.id, u.name, u.mail, \
-                ARRAY_AGG(COALESCE(r.local_name, r.name) ORDER BY COALESCE(r.local_name, r.name)) \
+                ARRAY_AGG(r.machine_name ORDER BY r.machine_name) \
                     FILTER (WHERE r.id IS NOT NULL) \
          FROM user_tenant ut \
          JOIN users u ON u.id = ut.user_id \
          LEFT JOIN user_tenant_role utr ON utr.user_id = ut.user_id AND utr.tenant_id = ut.tenant_id \
          LEFT JOIN roles r ON r.id = utr.role_id \
-         WHERE ut.tenant_id = $1 AND ut.is_active \
+         WHERE ut.tenant_id = $1 AND ut.is_active AND u.service_kind IS NULL \
          GROUP BY u.id, u.name, u.mail ORDER BY u.name",
     )
     .bind(tenant)
@@ -605,8 +651,8 @@ pub async fn list_members(pool: &PgPool, tenant: Uuid) -> Result<Vec<Member>> {
 /// never listed.
 pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
     sqlx::query_scalar(
-        "SELECT local_name FROM roles WHERE tenant_id = $1 AND local_name IS NOT NULL \
-         ORDER BY local_name",
+        "SELECT machine_name FROM roles WHERE tenant_id = $1 AND machine_name IS NOT NULL \
+         ORDER BY machine_name",
     )
     .bind(tenant)
     .fetch_all(pool)
@@ -635,14 +681,54 @@ pub async fn set_enabled(pool: &PgPool, machine_name: &str, enabled: bool) -> Re
     Ok(changed)
 }
 
-/// A site's own rate limit budgets (BG66a), as `trovato site limits`
-/// reports them: both `None` when the site has the install wide defaults.
+/// The tenant whose limits `trovato site limits <machine_name>` changes: a
+/// site, or the network itself (its machine name `default`), which has a
+/// cache share and no request or write budget (BG66c).
+///
+/// # Errors
+///
+/// When there is no such tenant, or `limits` gives the network a budget.
+async fn limits_target(
+    pool: &PgPool,
+    machine_name: &str,
+    limits: SiteRateLimits,
+) -> Result<Tenant> {
+    let tenant = Tenant::find_by_machine_name(pool, machine_name)
+        .await?
+        .with_context(|| format!("no such site: {machine_name}"))?;
+    if tenant.id == DEFAULT_TENANT_ID && (limits.requests.is_some() || limits.writes.is_some()) {
+        bail!(
+            "the network has no request or write budget (its host is bounded per address); \
+             only --cache-share applies to it"
+        );
+    }
+    Ok(tenant)
+}
+
+/// Refuse a budget of 0 and a share outside 1 to 100.
+fn check_limits(limits: SiteRateLimits) -> Result<()> {
+    if limits.requests == Some(0) || limits.writes == Some(0) {
+        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
+    }
+    if limits
+        .cache_share
+        .is_some_and(|share| !(1..=100).contains(&share))
+    {
+        bail!("a cache share is a percentage from 1 to 100; leave it out for the install default");
+    }
+    Ok(())
+}
+
+/// A site's own rate limit budgets (BG66a) and cache share (BG66c), as
+/// `trovato site limits` reports them: each `None` when the site has the
+/// install wide default. `default` names the network, which has only a
+/// share.
 ///
 /// # Errors
 ///
 /// When there is no such site, or the read fails.
 pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLimits> {
-    let tenant = find_site(pool, machine_name).await?;
+    let tenant = limits_target(pool, machine_name, SiteRateLimits::default()).await?;
     let stored: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT data -> 'rate_limit' FROM tenant WHERE id = $1")
             .bind(tenant.id)
@@ -654,9 +740,11 @@ pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLi
         .unwrap_or_default())
 }
 
-/// Set a site's own rate limit budgets (BG66a): requests and writes a
-/// minute, each `None` for the install wide default (`rate_limit.site`,
-/// `rate_limit.site_writes`). Both `None` removes the site's own budgets.
+/// Set a site's own rate limit budgets (BG66a) and cache share (BG66c):
+/// requests and writes a minute and a percentage, each `None` for the
+/// install wide default (`rate_limit.site`, `rate_limit.site_writes`,
+/// `rate_limit.site_cache_share`). All `None` removes the site's own. The
+/// network (`default`) takes only a share.
 /// Stored in `tenant.data`, read into every server's tenant directory on the
 /// `TenantDomains` bump this sends, so it holds on every server within the
 /// cache generation poll, and within the directory's refresh period on a
@@ -665,16 +753,15 @@ pub async fn rate_limits(pool: &PgPool, machine_name: &str) -> Result<SiteRateLi
 /// # Errors
 ///
 /// When there is no such site, a count is 0 (which would refuse every
-/// request to the site, its operator's included), or the write fails.
+/// request to the site, its operator's included), a share is outside 1 to
+/// 100, the network is given a budget, or the write fails.
 pub async fn set_rate_limits(
     pool: &PgPool,
     machine_name: &str,
     limits: SiteRateLimits,
 ) -> Result<()> {
-    if limits.requests == Some(0) || limits.writes == Some(0) {
-        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
-    }
-    let tenant = find_site(pool, machine_name).await?;
+    check_limits(limits)?;
+    let tenant = limits_target(pool, machine_name, limits).await?;
     let stored = serde_json::to_value(limits).context("failed to encode the rate limits")?;
     sqlx::query(
         "UPDATE tenant SET data = CASE WHEN $2::jsonb = '{}'::jsonb \
@@ -700,16 +787,15 @@ pub async fn set_rate_limits(
 ///
 /// # Errors
 ///
-/// When there is no such site, a count is 0, or the write fails.
+/// When there is no such site, a count is 0, a share is outside 1 to 100,
+/// the network is given a budget, or the write fails.
 pub async fn update_rate_limits(
     pool: &PgPool,
     machine_name: &str,
     change: SiteRateLimits,
 ) -> Result<SiteRateLimits> {
-    if change.requests == Some(0) || change.writes == Some(0) {
-        bail!("a site's budget is at least 1 a minute; leave it out for the install default");
-    }
-    let tenant = find_site(pool, machine_name).await?;
+    check_limits(change)?;
+    let tenant = limits_target(pool, machine_name, change).await?;
     // Only the fields being set: a `None` is not serialized, so `||` keeps
     // whatever the stored object has for it.
     let patch = serde_json::to_value(change).context("failed to encode the rate limits")?;
@@ -866,6 +952,9 @@ mod tests {
                     // Granted to existing sites' owners by the part 10
                     // migration, checked in `plugin::site_plugins`.
                     .filter(|p| **p != crate::plugin::site_plugins::ADMINISTER_SITE_PLUGINS)
+                    // Granted to existing sites' owners by BG65's migration,
+                    // checked below.
+                    .filter(|p| **p != crate::models::role::ADMINISTER_SITE_GROUP_TYPES)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -881,6 +970,13 @@ mod tests {
             migration.contains(&DEFAULT_TENANT_ID.to_string()),
             "the migration must skip the default tenant"
         );
+        let group_types = include_str!("../../migrations/20261231003365_site_group_types.sql");
+        assert!(group_types.contains(&format!(
+            "'{}'",
+            crate::models::role::ADMINISTER_SITE_GROUP_TYPES
+        )));
+        assert!(group_types.contains(&DEFAULT_TENANT_ID.to_string()));
+        assert!(OWNER_PERMISSIONS.contains(&crate::models::role::ADMINISTER_SITE_GROUP_TYPES));
     }
 
     #[test]

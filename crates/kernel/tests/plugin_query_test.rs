@@ -191,7 +191,13 @@ fn editor() -> UserContext {
     )
 }
 
+/// One turn at the seam types' rows, across both copies of this target.
+static TYPES_TURN: common::SiteLock = common::SiteLock::new("plugin_query_types");
+
 async fn ensure_types(app: &TestApp) {
+    // Every test here reads the newest rows of these three types, so a row the other
+    // copy seeds meanwhile is in its answer: one copy at a time.
+    TYPES_TURN.hold().await;
     for machine in [SITE, NEWS, DOCS] {
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -500,10 +506,24 @@ fn a_background_call_needs_item_background_for_content_only() {
         let app = shared_app().await;
         ensure_types(app).await;
         let wat = query_probe(&of_type(SITE).to_string(), "{}");
-        let answer = probe(app, &wat, UserContext::background(), policy(&[]), false).await;
+        let answer = probe(
+            app,
+            &wat,
+            common::system_context(&app.db).await,
+            policy(&[]),
+            false,
+        )
+        .await;
         assert_eq!(answer.code, host_errors::ERR_ITEM_BACKGROUND_DENIED);
 
-        let answer = probe(app, &wat, UserContext::background(), policy(&[]), true).await;
+        let answer = probe(
+            app,
+            &wat,
+            common::system_context(&app.db).await,
+            policy(&[]),
+            true,
+        )
+        .await;
         assert!(answer.code > 0, "with item_background: {}", answer.code);
 
         let item = seed(app, SITE, 1, 1_007, LIVE_STAGE_ID, json!({})).await;
@@ -512,7 +532,7 @@ fn a_background_call_needs_item_background_for_content_only() {
         let answer = probe(
             app,
             &query_probe(&own.to_string(), "{}"),
-            UserContext::background(),
+            common::system_context(&app.db).await,
             policy(&[OWN_TABLE]),
             false,
         )

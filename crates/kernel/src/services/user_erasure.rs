@@ -486,7 +486,6 @@ pub(crate) async fn erase(
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
-    anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     loop {
@@ -525,19 +524,32 @@ pub(crate) async fn erase(
         ).bind(&ids).execute(&mut **tx).await?;
         sqlx::query("DELETE FROM url_alias a USING item i WHERE i.id=ANY($1) AND a.tenant_id=i.tenant_id AND a.source='/item/' || i.id")
             .bind(&ids).execute(&mut **tx).await?;
+        crate::aggregate::tag_index::release_everywhere(tx, &ids).await?;
         sqlx::query("DELETE FROM item WHERE id=ANY($1)")
             .bind(&ids)
             .execute(&mut **tx)
             .await?;
     }
+    let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let deleted = crate::models::user::User::service_account_id(
+        tx,
+        tenant,
+        crate::models::user::ServiceKind::Deleted,
+    )
+    .await?;
     sqlx::query("UPDATE item_revision SET author_id=$2 WHERE author_id=$1")
         .bind(id)
-        .bind(uuid::Uuid::nil())
+        .bind(deleted)
         .execute(&mut **tx)
         .await?;
+    // What stage publish records keep to undo them goes the same way.
+    crate::stage::undo::erase_user(tx, id, uuid::Uuid::nil()).await?;
     sqlx::query("UPDATE comment c SET subject=NULL,body='',author_id=$2,tombstone=true
                  WHERE c.author_id=$1 AND EXISTS (SELECT 1 FROM comment reply WHERE reply.parent_id=c.id)")
-        .bind(id).bind(uuid::Uuid::nil()).execute(&mut **tx).await?;
+        .bind(id).bind(deleted).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM comment WHERE author_id=$1")
         .bind(id)
         .execute(&mut **tx)
@@ -651,13 +663,13 @@ pub async fn replay_erasures(
     sessions: &super::session_registry::SessionRegistry,
     mut deleted: impl FnMut(uuid::Uuid),
 ) -> anyhow::Result<usize> {
-    let actor = crate::tap::UserContext::background();
+    let actor = crate::services::system_account::context_or_unloaded(pool).await;
     let mut count = 0;
-    let mut after = uuid::Uuid::nil();
+    let mut after: Option<uuid::Uuid> = None;
     loop {
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
             "SELECT e.user_id FROM erased_account e JOIN users u ON u.id = e.user_id \
-             WHERE e.user_id > $1 ORDER BY e.user_id LIMIT $2",
+             WHERE ($1::uuid IS NULL OR e.user_id > $1) ORDER BY e.user_id LIMIT $2",
         )
         .bind(after)
         .bind(REPLAY_BATCH)
@@ -672,6 +684,6 @@ pub async fn replay_erasures(
                 deleted(id);
             }
         }
-        after = last;
+        after = Some(last);
     }
 }

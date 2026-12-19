@@ -16,7 +16,9 @@
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
 # docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
 # and the import memory script's database handling (scripts/import-memory.sh)
-# and the bash 3.2 check (scripts/ci-check-bash32.sh). Fed
+# and the bash 3.2 check (scripts/ci-check-bash32.sh), and the advisory issue
+# (scripts/security-audit-issue.sh) and pin bump pull request
+# (scripts/advisory-pin-pr.sh), against a stand-in `gh`. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds only the
 # image guard's small binary (crates/ci-tools); it runs in seconds.
@@ -265,6 +267,10 @@ bshard() {
     FAKE_BUNDLE="$WORK/bb/bundle" KERNEL_DIR="$K" CARGO_TARGET_DIR="$WORK/btarget" WEIGHTS="$WORK/bweights.txt" \
     SHARD=1 TOTAL_SHARDS=1 "$@" "$ROOT/scripts/ci-test-shard.sh"
 }
+echo "@default 17" > "$WORK/bweights.txt"
+expect "partition: five unlisted targets" 0 bshard
+cp "$WORK/out" "$WORK/out.copy"
+expect "partition: each gets @default" 0 grep -F "planned load, shard 1: 85 s" "$WORK/out.copy"
 echo "@default 10" > "$WORK/bweights.txt"
 logs() { # logs <name> <text>: the fake cargo and bundle were called with the text
   if grep -qF -- "$2" "$WORK/bundle.log" 2> /dev/null; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     log:    /' "$WORK/bundle.log" 2> /dev/null; fi
@@ -485,10 +491,19 @@ expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
 # Weights drift, over every shard.
 mkshard "$WORK/d/1" 700 300 true 20 10 1
 mkshard "$WORK/d/2" 700 300 true 20 10 1
+mkdir -p "$WORK/run"
+cp -R "$WORK/d/1" "$WORK/run/test-timings-shard-1"
+expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
+rm "$WORK/run/test-timings-shard-1/pass-2.txt"
+expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH" -f runs=0' .github/workflows/refresh-weights.yml
+expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
+expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
 expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
 mkshard "$WORK/d/far" 700 300 true 45 10 1
 expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
-tb_has "drift: the failure gives the line to write" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: the failure gives the main refresh candidate" "Main refresh candidate: trovato-kernel::a_test 90.0"
 tb_has "drift: and the file" ".config/ci-test-weights.txt"
 mkshard "$WORK/d/fast" 700 300 true 8 10 1
 expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
@@ -496,8 +511,12 @@ mkshard "$WORK/d/small" 700 300 true 20 10 6
 expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
 mkshard "$WORK/d/new" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
-expect "drift: an unlisted target over twice @default fails" 1 tb drift "$WORK/d/1" "$WORK/d/new"
-tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel::new_test 22.0"
+expect "drift: an unlisted target over twice @default passes" 0 tb drift "$WORK/d/1" "$WORK/d/new"
+tb_has "drift: notice names the target and time" "::notice::trovato-kernel::new_test measured 22.0 s"
+expect "refresh: calibrated median of both passes" 0 env BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-refresh-weights.sh" "$WORK/d/fast" "$WORK/d/new" "$WORK/d/far"
+tb_has "refresh: median" "trovato-kernel::a_test 40.0"
+tb_has "refresh: new target" "trovato-kernel::new_test 22.0"
+tb_has "refresh: preserves directives" "@per_target 3"
 mkshard "$WORK/d/new2" 700 300 true 20 10 1
 echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
 expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
@@ -515,13 +534,13 @@ mkdrift "$WORK/d/slowrunner" 54 30
 expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
 mkdrift "$WORK/d/outlier" 50 20
 expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
-tb_has "drift: and gives the line at the index" "Change its line to: trovato-kernel::w1_test 100.0"
+tb_has "drift: and gives the line at the index" "Main refresh candidate: trovato-kernel::w1_test 100.0"
 expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
 tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
 mkshard "$WORK/d/with space" 700 300 true 45 10 1
 expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
-tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0"
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
@@ -558,7 +577,7 @@ tb_has "suite: its index says so" "runner index 1.300"
 tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
 mksuite "$WORK/u/new" 5 5 new_test 7.5
 expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
-tb_has "suite: the failure gives the line to write" "suite 255 | <date and run>: <why the added time is worth it>"
+tb_has "suite: the failure gives the main refresh candidate" "suite 255 | <date and run>: <why the added time is worth it>"
 tb_has "suite: and the file" ".config/ci-budgets.txt"
 mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
 expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
@@ -640,6 +659,42 @@ fi
 awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/budgets-job"
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
+
+# The Test and Coverage jobs share one partition (B619a): the same shard
+# list, and each job's one TOTAL_SHARDS line reads the count from its own
+# matrix, so changing one list without the other, or setting a literal
+# count, fails. Comments are not lines.
+shard_parity() {
+  awk '
+    /^  [a-z][a-z-]*:$/ { job = $1; sub(/:$/, "", job); next }
+    job != "test" && job != "coverage" { next }
+    /^[ \t]*#/ { next }
+    /^        shard: \[/ { list[job] = $0; lists[job]++ }
+    /^[ \t]*TOTAL_SHARDS:/ {
+      if ($0 == "      TOTAL_SHARDS: ${{ strategy.job-total }}") good[job]++; else bad[job]++
+    }
+    END {
+      ok = 1
+      for (i = 1; i <= 2; i++) {
+        j = (i == 1) ? "test" : "coverage"
+        if (lists[j] != 1) { print j ": " lists[j] + 0 " shard lists"; ok = 0 }
+        if (good[j] != 1 || bad[j] > 0) { print j ": TOTAL_SHARDS is not its matrix count alone"; ok = 0 }
+      }
+      if (list["test"] != list["coverage"]) { print "the shard lists differ"; ok = 0 }
+      exit !ok
+    }' "$1"
+}
+expect "shards: the workflow as committed passes" 0 shard_parity "$ROOT/.github/workflows/ci.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^        shard: \[/ { print "        shard: [1, 2, 3, 4]"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-list.yml"
+expect "shards: a Coverage list unlike the Test list fails" 1 shard_parity "$WORK/shards-list.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { print "      # TOTAL_SHARDS: ${{ strategy.job-total }}"; print "      TOTAL_SHARDS: 6"; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-literal.yml"
+expect "shards: a literal Coverage count beside a commented-out one fails" 1 shard_parity "$WORK/shards-literal.yml"
+awk '/^  coverage:/ { c = 1 } /^  [a-z][a-z-]*:$/ && !/^  coverage:/ { c = 0 }
+  c && /^      TOTAL_SHARDS:/ { next }
+  /^      TOTAL_SHARDS: \$\{\{ strategy.job-total \}\}$/ && !c { print; print; next } { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/shards-twice.yml"
+expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parity "$WORK/shards-twice.yml"
 
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
@@ -2150,11 +2205,14 @@ temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.joi
 
 # ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
 # The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Through `cargo run`, so each case runs what
-# this tree builds wherever Cargo is configured to put it; the first call
-# builds it.
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
 
-reg_bin() { cargo run --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p trovato-ci-tools --bin ci-check-image-registries -- "$@"; }
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
 reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
 expect "registries: the repository passes" 0 reg_bin
 expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
@@ -2198,7 +2256,7 @@ expect "registries: setup-buildx without a builder image fails" 1 reg '      - u
 expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:latest'
-expect "registries: the allowlisted builder image passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1'
 expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
@@ -2218,11 +2276,31 @@ expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=htt
 expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
 expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
 expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
-expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
 expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
 expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── ci-tools-bin.sh (B575ad) ────────────────────────────────────────────────
+# A failed build, or one that names no binary, leaves no CI_CHECK_ path
+# behind, even one the caller inherited from another build or checkout, so a
+# guard can never pass by running a stale binary. A fake cargo on PATH.
+
+mkdir -p "$WORK/fakecargo-fail" "$WORK/fakecargo-nobin"
+printf '#!/bin/sh\necho "error: could not compile" >&2\nexit 101\n' > "$WORK/fakecargo-fail/cargo"
+printf '#!/bin/sh\necho %s\n' "'{\"reason\":\"build-finished\",\"success\":true}'" > "$WORK/fakecargo-nobin/cargo"
+chmod +x "$WORK/fakecargo-fail/cargo" "$WORK/fakecargo-nobin/cargo"
+# helper_left_nothing <fake cargo dir>: with every path inherited, the build
+# must fail and leave none set.
+helper_left_nothing() {
+  CI_CHECK_IMAGE_REGISTRIES=/usr/bin/true CI_CHECK_NO_NEW_PYTHON=/usr/bin/true FLAKE_GATE=/usr/bin/true FLAKE_LINT=/usr/bin/true PATH="$1:$PATH" \
+    bash -c '. "$0/scripts/ci-tools-bin.sh"; if ci_tools_build; then exit 1; fi
+      [ -z "${CI_CHECK_IMAGE_REGISTRIES:-}${CI_CHECK_NO_NEW_PYTHON:-}${FLAKE_GATE:-}${FLAKE_LINT:-}" ]' "$ROOT"
+}
+expect "ci-tools-bin: a failed build unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-fail"
+expect "ci-tools-bin: a build naming no binary unsets inherited paths" 0 helper_left_nothing "$WORK/fakecargo-nobin"
+expect "ci-tools-bin: the real build sets each path" 0 test -x "$CI_CHECK_IMAGE_REGISTRIES" -a -x "$CI_CHECK_NO_NEW_PYTHON" -a -x "$FLAKE_GATE" -a -x "$FLAKE_LINT"
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
@@ -2457,6 +2535,236 @@ echo "$COUNTED" > "$WAIT_DIR/artifacts.1"
 echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: --sha finds the run, then its artifact" 0 wait_prebuilt --sha abc123 pull_request
 has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+wait_scenario sha-events
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs.1"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha with two events finds the second's run" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
+if [ "$(calls runs)" = 2 ] && [ "$(calls sleep)" = 0 ]; then pass "wait: asking both on the first poll"; else fail "wait: asking both on the first poll ($(calls runs) runs calls, $(calls sleep) sleeps)"; fi
+has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+# ── security-audit-issue.sh ──────────────────────────────────────────────────
+
+# A stand-in `gh` for the advisory issue and the pin bump pull request. State in
+# $GHS: `issues` (open issue numbers, one a line), `prs` (the JSON `gh pr list`
+# answers), `auto` (true or false: auto merge on the pull request), and flags
+# `fail-list`, `fail-disable`, `disable-noop` and `race` (an issue number
+# another run files at the moment this one does). Every call goes to `log`.
+mkdir -p "$WORK/ghbin"
+cat > "$WORK/ghbin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "gh $*" >> "$GHS/log"
+jqarg=""; prev=""
+for a in "$@"; do [ "$prev" = --jq ] && jqarg=$a; prev=$a; done
+filter() { if [ -n "$jqarg" ]; then jq -r "$jqarg"; else cat; fi; }
+case "$1 $2" in
+  "label create") exit 1 ;;
+  "issue list")
+    [ ! -e "$GHS/fail-list" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }
+    touch "$GHS/issues"
+    jq -R 'select(length > 0) | {number: tonumber}' "$GHS/issues" | jq -s . | filter ;;
+  "issue create")
+    if [ -e "$GHS/race" ]; then cat "$GHS/race" >> "$GHS/issues"; fi
+    n=$(( $(sort -n "$GHS/issues" | tail -n 1) + 1 ))
+    echo "$n" >> "$GHS/issues"; echo "https://github.com/o/r/issues/$n" ;;
+  "issue close")
+    grep -vx "$3" "$GHS/issues" > "$GHS/issues.new" || true
+    mv "$GHS/issues.new" "$GHS/issues" ;;
+  "issue comment"|"issue edit"|"pr edit"|"pr close") ;;
+  "pr list") filter < "$GHS/prs" ;;
+  "pr view")
+    if [ "$(cat "$GHS/auto")" = true ]; then echo '{"autoMergeRequest":{"mergeMethod":"SQUASH"}}'; else echo '{"autoMergeRequest":null}'; fi | filter ;;
+  "pr create") echo "https://github.com/o/r/pull/42" ;;
+  "pr merge")
+    case " $* " in
+      *" --disable-auto "*)
+        [ ! -e "$GHS/fail-disable" ] || exit 1
+        [ -e "$GHS/disable-noop" ] || echo false > "$GHS/auto" ;;
+      *" --auto "*) echo true > "$GHS/auto" ;;
+    esac ;;
+  "api "*) echo 123 ;;
+  *) echo "unexpected gh $*" >&2; exit 1 ;;
+esac
+GH
+chmod +x "$WORK/ghbin/gh"
+GHS=""
+gh_state() { # gh_state <name>: a fresh state directory, in GHS
+  GHS="$WORK/ghs/$1"; rm -rf "$GHS"; mkdir -p "$GHS"; : > "$GHS/log"; : > "$GHS/issues"
+  echo '[]' > "$GHS/prs"; echo false > "$GHS/auto"
+}
+sai() { PATH="$WORK/ghbin:$PATH" GHS="$GHS" "$ROOT/scripts/security-audit-issue.sh" "$@"; }
+logged() { # logged <name> <text>: the stand-in gh was called with exactly the text
+  if grep -qxF -- "gh $2" "$GHS/log"; then pass "$1"; else fail "$1"; echo "     wanted: gh $2"; sed 's/^/     got:    /' "$GHS/log"; fi
+}
+not_logged() { # not_logged <name> <pattern>: no call matches the extended regex
+  if grep -qE -- "$2" "$GHS/log"; then fail "$1"; sed 's/^/     got:    /' "$GHS/log"; else pass "$1"; fi
+}
+
+E=$'\033'
+cat > "$WORK/audit-raw.log" <<EOF2
+${E}[0m${E}[0m${E}[1m${E}[31mCrate:    ${E}[0m lettre
+${E}[0m${E}[0m${E}[1m${E}[31mVersion:  ${E}[0m 0.11.1
+${E}[0m${E}[0m${E}[1m${E}[31mTitle:    ${E}[0m SMTP command injection
+${E}[0m${E}[0m${E}[1m${E}[31mID:       ${E}[0m RUSTSEC-2026-0649
+${E}[0m${E}[0m${E}[1m${E}[31mSeverity: ${E}[0m 7.5 (high)
+${E}[0m${E}[0m${E}[1m${E}[31mSolution: ${E}[0m Upgrade to >=0.11.2
+
+Crate:     paste
+Version:   1.0.15
+Warning:   unmaintained
+ID:        RUSTSEC-2024-0436
+
+error: 1 vulnerability found!
+EOF2
+expect "issue: findings of a coloured log" 0 sai findings "$WORK/audit-raw.log"
+has "issue: names the vulnerability, from a log cargo coloured" "$WORK/out" '- **RUSTSEC-2026-0649** in `lettre`, severity 7.5 (high). Upgrade to >=0.11.2'
+has "issue: and counts it" "$WORK/out" '**The audit reports 1 vulnerable dependency finding(s) on `main`:**'
+if grep -q RUSTSEC-2024-0436 "$WORK/out"; then fail "issue: an unmaintained warning is not a finding"; else pass "issue: an unmaintained warning is not a finding"; fi
+
+printf 'security-audit: could not fetch https://github.com/rustsec/advisory-db.git\n' > "$WORK/audit-broken.log"
+expect "issue: findings of a broken audit" 0 sai findings "$WORK/audit-broken.log"
+has "issue: a broken audit is not reported as a vulnerability" "$WORK/out" "**The audit failed without reporting a vulnerability.** It did not run to"
+if grep -q "vulnerable dependency finding" "$WORK/out"; then fail "issue: and claims no vulnerable dependency"; else pass "issue: and claims no vulnerable dependency"; fi
+
+: > "$WORK/audit-many.log"
+for i in $(seq 1 60); do
+  printf 'Crate:     c%s\nID:        RUSTSEC-2026-%04d\nSolution:  %s\n\n' "$i" "$i" "$(printf 'x%.0s' $(seq 1 400))" >> "$WORK/audit-many.log"
+done
+expect "issue: findings of 60 vulnerabilities" 0 sai findings "$WORK/audit-many.log"
+if [ "$(grep -c '^- \*\*RUSTSEC' "$WORK/out")" = 50 ]; then pass "issue: names at most 50"; else fail "issue: names at most 50 ($(grep -c '^- \*\*RUSTSEC' "$WORK/out"))"; fi
+has "issue: and says how many more" "$WORK/out" "- and 10 more; the audit output lists them all."
+if [ "$(awk '{ if (length($0) > m) m = length($0) } END { print m }' "$WORK/out")" -le 300 ]; then pass "issue: no line longer than 300"; else fail "issue: no line longer than 300"; fi
+
+echo "body" > "$WORK/issue-body.md"
+gh_state open-none
+expect "issue: open with none open" 0 sai open "$WORK/issue-body.md"
+has "issue: files one" "$GHS/issues" "1"
+logged "issue: under its title and label" "issue create --title Security audit: live advisories on main --label security-audit --body-file $WORK/issue-body.md"
+
+gh_state open-one
+echo 5 > "$GHS/issues"
+expect "issue: open with one open" 0 sai open "$WORK/issue-body.md"
+logged "issue: comments on it" "issue comment 5 --body-file $WORK/issue-body.md"
+not_logged "issue: and files none" "issue create"
+
+gh_state open-two
+printf '9\n4\n' > "$GHS/issues"
+expect "issue: open with two open" 0 sai open "$WORK/issue-body.md"
+logged "issue: comments on the oldest" "issue comment 4 --body-file $WORK/issue-body.md"
+has "issue: and closes the newer as its duplicate" "$GHS/issues" "4"
+if [ "$(wc -l < "$GHS/issues" | tr -d ' ')" = 1 ]; then pass "issue: leaving one open"; else fail "issue: leaving one open"; fi
+
+gh_state open-race
+echo 3 > "$GHS/race"
+expect "issue: open racing another run's filing" 0 sai open "$WORK/issue-body.md"
+if [ "$(cat "$GHS/issues")" = 3 ]; then pass "issue: one issue open after the race, the other run's"; else fail "issue: one issue open after the race ($(tr '\n' ' ' < "$GHS/issues"))"; fi
+logged "issue: which gets this run's body" "issue comment 3 --body-file $WORK/issue-body.md"
+logged "issue: and this run's issue is closed as its duplicate" "issue close 4 --reason not planned --comment Duplicate of #3."
+
+gh_state close-fail
+echo 5 > "$GHS/issues"; touch "$GHS/fail-list"
+expect "issue: close fails when the lookup fails" 1 sai close "clean"
+if grep -q "no advisory issue open" "$WORK/out"; then fail "issue: and does not say none is open"; else pass "issue: and does not say none is open"; fi
+
+gh_state close-two
+printf '4\n9\n' > "$GHS/issues"
+expect "issue: close with two open" 0 sai close "clean"
+if [ ! -s "$GHS/issues" ]; then pass "issue: closes both"; else fail "issue: closes both"; fi
+
+gh_state close-none
+expect "issue: close with none open" 0 sai close "clean"
+has "issue: says none is open" "$WORK/out" "security-audit-issue: no advisory issue open."
+
+# ── advisory-pin-pr.sh ───────────────────────────────────────────────────────
+
+PIN_OLD=1111111111111111111111111111111111111111
+PIN_NEW=2222222222222222222222222222222222222222
+PR_REMOTE="$WORK/pin/remote.git"
+mkdir -p "$WORK/pin"
+git init -q --bare -b main "$PR_REMOTE"
+git init -q -b main "$WORK/pin/seed"
+mkdir -p "$WORK/pin/seed/.cargo"
+printf '# commentary\n#\n%s\n' "$PIN_OLD" > "$WORK/pin/seed/.cargo/advisory-db-pin"
+git -C "$WORK/pin/seed" add .cargo
+git -C "$WORK/pin/seed" -c user.name=t -c user.email=t@t commit -q -m seed
+git -C "$WORK/pin/seed" push -q "$PR_REMOTE" main
+pin_checkout() { # pin_checkout <name>: a clone of main with the pin moved to PIN_NEW, in PINWT
+  PINWT="$WORK/pin/$1"; rm -rf "$PINWT"
+  git clone -q "file://$PR_REMOTE" "$PINWT"
+  printf '# commentary\n#\n%s\n' "$PIN_NEW" > "$PINWT/.cargo/advisory-db-pin"
+  printf 'findings\n' > "$PINWT/findings.md"; printf 'log\n' > "$PINWT/audit-plain.log"
+}
+pinpr() { (cd "$PINWT" && PATH="$WORK/ghbin:$PATH" GHS="$GHS" BUMP_BRANCH=automation/advisory-db-pin \
+  ADVISORY_DB_URL=https://example.invalid/advisory-db.git RUN_URL=https://example.invalid/run \
+  APP_SLUG=trovato-pin-bump GITHUB_OUTPUT="$GHS/output" "$ROOT/scripts/advisory-pin-pr.sh" "$@"); }
+branch_sha() { git -C "$PR_REMOTE" rev-parse --verify --quiet refs/heads/automation/advisory-db-pin || true; }
+OWN_PR='[{"number":7,"isCrossRepository":false}]'
+FORK_PR='[{"number":8,"isCrossRepository":true}]'
+
+git -C "$PR_REMOTE" update-ref -d refs/heads/automation/advisory-db-pin 2> /dev/null || true
+gh_state pr-new; pin_checkout pr-new
+expect "pin pr: a passing pin with no pull request" 0 pinpr publish "$PIN_NEW" 0
+logged "pin pr: opens one" "pr create --base main --head automation/advisory-db-pin --title Advisory database pin to ${PIN_NEW:0:12} ($(date -u +%F)) --body-file pr-body.md"
+logged "pin pr: and sets it to merge at the pushed commit" "pr merge 42 --auto --squash --match-head-commit $(branch_sha)"
+has "pin pr: and reports its number" "$GHS/output" "number=42"
+PUSHED=$(branch_sha)
+
+gh_state pr-same; pin_checkout pr-same; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: the same pin again on the same main" 0 pinpr publish "$PIN_NEW" 0
+if [ "$(branch_sha)" = "$PUSHED" ]; then pass "pin pr: is not pushed again"; else fail "pin pr: is not pushed again"; fi
+logged "pin pr: updates the open pull request" "pr edit 7 --title Advisory database pin to ${PIN_NEW:0:12} ($(date -u +%F)) --body-file pr-body.md"
+logged "pin pr: and sets it to merge at the commit already there" "pr merge 7 --auto --squash --match-head-commit $PUSHED"
+
+# Someone adds a file to the bump branch: same pin, same parent, more in it.
+git clone -q "file://$PR_REMOTE" "$WORK/pin/extra"
+git -C "$WORK/pin/extra" checkout -q automation/advisory-db-pin
+echo extra > "$WORK/pin/extra/extra.txt"
+git -C "$WORK/pin/extra" add extra.txt
+git -C "$WORK/pin/extra" -c user.name=t -c user.email=t@t commit -q --amend -m extra
+git -C "$WORK/pin/extra" push -q --force origin automation/advisory-db-pin
+EXTRA=$(branch_sha)
+gh_state pr-extra; pin_checkout pr-extra; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: a branch with more than the pin in it" 0 pinpr publish "$PIN_NEW" 0
+if [ "$(branch_sha)" != "$EXTRA" ] && ! git -C "$PR_REMOTE" cat-file -e "$(branch_sha):extra.txt" 2> /dev/null; then
+  pass "pin pr: is replaced by the audited change"; else fail "pin pr: is replaced by the audited change"; fi
+not_logged "pin pr: and is never set to merge at the commit with more in it" "match-head-commit $EXTRA"
+logged "pin pr: only at the audited one" "pr merge 7 --auto --squash --match-head-commit $(branch_sha)"
+
+gh_state pr-fork; pin_checkout pr-fork; echo "$FORK_PR" > "$GHS/prs"
+expect "pin pr: a fork's pull request from a branch of the same name" 0 pinpr publish "$PIN_NEW" 0
+not_logged "pin pr: is never edited or merged" "pr (edit|merge) 8"
+logged "pin pr: this repository's own is opened instead" "pr merge 42 --auto --squash --match-head-commit $(branch_sha)"
+
+gh_state pr-stale-fork; echo "$FORK_PR" > "$GHS/prs"
+expect "pin pr: close-stale with only a fork's pull request" 0 pinpr close-stale "$PIN_NEW"
+not_logged "pin pr: closes nothing" "pr close"
+gh_state pr-stale; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: close-stale with the bump open" 0 pinpr close-stale "$PIN_NEW"
+logged "pin pr: closes it" "pr close 7 --delete-branch --comment \`main\` already pins the advisory database head \`$PIN_NEW\`. Closing."
+
+# A failing pin on a pull request a passing day set to merge.
+PIN_NEW=3333333333333333333333333333333333333333
+BEFORE=$(branch_sha)
+gh_state pr-fail-disable; pin_checkout pr-fail-disable; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"; touch "$GHS/fail-disable"
+expect "pin pr: a failing pin when auto merge cannot be turned off" 1 pinpr publish "$PIN_NEW" 1
+if [ "$(branch_sha)" = "$BEFORE" ]; then pass "pin pr: is not pushed"; else fail "pin pr: is not pushed"; fi
+
+gh_state pr-fail-noop; pin_checkout pr-fail-noop; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"; touch "$GHS/disable-noop"
+expect "pin pr: a failing pin when auto merge stays on after turning it off" 1 pinpr publish "$PIN_NEW" 1
+if [ "$(branch_sha)" = "$BEFORE" ]; then pass "pin pr: is not pushed either"; else fail "pin pr: is not pushed either"; fi
+
+gh_state pr-fail; pin_checkout pr-fail; echo "$OWN_PR" > "$GHS/prs"; echo true > "$GHS/auto"
+expect "pin pr: a failing pin on a pull request set to merge" 0 pinpr publish "$PIN_NEW" 1
+logged "pin pr: turns auto merge off" "pr merge 7 --disable-auto"
+has "pin pr: and it is off" "$GHS/auto" "false"
+if git -C "$PR_REMOTE" show "$(branch_sha):.cargo/advisory-db-pin" | grep -qx "$PIN_NEW"; then pass "pin pr: then pushes the failing pin"; else fail "pin pr: then pushes the failing pin"; fi
+not_logged "pin pr: and never sets it to merge" "pr merge 7 --(auto|squash)"
+if grep -qxF findings "$PINWT/pr-body.md"; then pass "pin pr: the findings are in its body"; else fail "pin pr: the findings are in its body"; fi
+
+gh_state pr-fail-off; pin_checkout pr-fail-off; echo "$OWN_PR" > "$GHS/prs"
+expect "pin pr: a failing pin with auto merge already off" 0 pinpr publish "$PIN_NEW" 1
+not_logged "pin pr: does not touch merging" "pr merge"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

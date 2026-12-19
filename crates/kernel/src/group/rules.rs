@@ -62,7 +62,7 @@ use crate::models::Item;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 // The unit tests below name the implied site roles.
 #[cfg(test)]
-use crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
+use crate::models::role::well_known::AUTHENTICATED_MACHINE_NAME;
 use crate::tap::UserContext;
 
 use crate::access::decide::{
@@ -76,15 +76,15 @@ pub use crate::access::decide::{BYPASS_GROUP_ACCESS, GroupDecision};
 /// item check does not skip group facts for it, since `bypass group access`
 /// keeps what a group grants ([`skips_group_facts`]).
 pub fn bypasses(user: &UserContext) -> bool {
-    user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
+    user.is_admin() || user.has_permission(BYPASS_GROUP_ACCESS)
 }
 
 /// Whether group facts cannot change the item check for `user`: the site
-/// administrator and the background principal, whom its first step allows,
-/// so a caller can skip gathering them. A holder of `bypass group access`
+/// administrator, whom its first step allows, so a caller can skip gathering
+/// them. A holder of `bypass group access`
 /// is not one: a group may still allow them what site rules do not.
 pub fn skips_group_facts(user: &UserContext) -> bool {
-    user.is_admin() || user.is_background()
+    user.is_admin()
 }
 
 /// The viewer as group roles see them.
@@ -691,7 +691,9 @@ impl Sql<'_> {
                 match cond {
                     Cond::Published => terms.push("item.status = 1".to_string()),
                     Cond::Unpublished => terms.push("item.status <> 1".to_string()),
-                    Cond::Own if self.viewer.authenticated => {
+                    // The one ownership rule: a signed in person, never the
+                    // anonymous visitor or the `system` account.
+                    Cond::Own if self.viewer.signed_in_person() => {
                         terms.push(format!("item.author_id = {}::uuid", self.uid));
                     }
                     Cond::Own => possible = false,
@@ -811,7 +813,7 @@ fn predicate_sql(
     let governed_template = format!("({})", governed.join(" OR "));
     let governed_values = g.params.values;
 
-    if viewer.admin || viewer.background || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
+    if viewer.admin || !rule::has_permission(viewer, BYPASS_GROUP_ACCESS) {
         return Some(GroupPredicate {
             template,
             values,
@@ -1922,13 +1924,13 @@ mod tests {
             role(
                 "visitor",
                 RoleScope::Outsider,
-                &[AUTHENTICATED_ROLE_NAME],
+                &[AUTHENTICATED_MACHINE_NAME],
                 &["view content"],
             ),
             role(
                 "member",
                 RoleScope::Insider,
-                &[AUTHENTICATED_ROLE_NAME],
+                &[AUTHENTICATED_MACHINE_NAME],
                 &["view content"],
             ),
         ];
@@ -1960,9 +1962,9 @@ mod tests {
     fn facts_answer_only_for_their_viewer_operation_and_items() {
         let set = set();
         let member = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let other = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let asked = page(Uuid::now_v7());
         let missing = page(Uuid::now_v7());
         let mut facts = GroupFacts::new("view", &member);
@@ -2056,7 +2058,7 @@ mod tests {
         let set = set();
         let governing = set.governing("view");
         let user = UserContext::authenticated(Uuid::now_v7(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let viewer = Viewer::of(&user);
         let grants = |member: bool| GroupGrants {
             by_type: governing
@@ -2114,7 +2116,7 @@ mod tests {
     #[test]
     fn a_site_rule_applies_to_ungoverned_rows() {
         let user = UserContext::authenticated(Uuid::nil(), vec![])
-            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+            .with_roles(vec![AUTHENTICATED_MACHINE_NAME.into()]);
         let p = set().predicate_expr_for("view", &user, None).unwrap();
         assert!(!p.may_allow_unpublished());
         assert_eq!(
@@ -2211,7 +2213,7 @@ mod tests {
             Uuid::now_v7(),
             vec!["access content".into(), BYPASS_GROUP_ACCESS.into()],
         )
-        .with_roles(vec![AUTHENTICATED_ROLE_NAME.to_string()]);
+        .with_roles(vec![AUTHENTICATED_MACHINE_NAME.to_string()]);
         assert_eq!(set.predicate_for("view", &bypass, None), None);
         let expr = set.predicate_expr_for("view", &bypass, None).unwrap();
         assert_eq!(expr.to_sql(), "TRUE");

@@ -13,7 +13,7 @@ const doc = fs.readFileSync(path.join(here, '../../docs/admin/inventory.md'), 'u
 const kernel = doc.split('<!-- kernel routes -->')[1].split('<!-- end kernel routes -->')[0];
 
 /** Not pages: an image and JSON endpoints. */
-const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
+const NOT_PAGES = new Set(['/admin/appearance/{theme}/screenshot', '/admin/appearance/customise/accent', '/admin/stage/current', '/admin/embed/status', '/admin/search/suggest']);
 
 export const routes = kernel
   .split('\n')
@@ -87,6 +87,8 @@ const LISTED_ON = {
   // Its first publish changed a Live item; the result page links the
   // comparison of Live before and after.
   '/admin/content/stages/{stage}/publishes/{id}/compare/{item}': '/admin/content/stages/{stage}/publishes/{id}',
+  // The result page offers the undo of its publish (B432).
+  '/admin/content/stages/{stage}/publishes/{id}/undo': '/admin/content/stages/{stage}/publishes/{id}',
 };
 
 /** Pages that link to no instance of a route, and where one is found. */

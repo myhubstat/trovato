@@ -265,6 +265,22 @@ impl GatherQueryBuilder {
         sql
     }
 
+    /// The SELECT of one row of a tag page read by cursor (BG11 part 7):
+    /// the projection and every predicate, narrowed to the item the outer
+    /// statement's `k.item_id` names. No order, no limit.
+    pub(crate) fn build_for_keyed_item(&self) -> String {
+        let mut query = self.build_select();
+        query.and_where(Expr::cust(format!(
+            "{}.id = k.item_id",
+            self.definition.base_table
+        )));
+        let mut sql = query.to_string(PostgresQueryBuilder);
+        if (self.language.is_some() || self.pending_stage().is_some()) && self.is_item_table() {
+            sql = self.apply_translation_coalesce(sql);
+        }
+        sql
+    }
+
     /// The SELECT every window is cut from: projection, joins, every
     /// predicate, and any grouping. No order, no limit.
     fn build_select(&self) -> SelectStatement {
@@ -305,6 +321,7 @@ impl GatherQueryBuilder {
 
         // Filter by stage (only for stage-aware tables like `item`)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Filter by item_type if specified
         if let Some(ref item_type) = self.definition.item_type {
@@ -357,6 +374,7 @@ impl GatherQueryBuilder {
 
         // Stage filter (only for stage-aware tables)
         self.add_stage_filter(&mut query);
+        self.add_kind_filter(&mut query);
 
         // Item type filter
         if let Some(ref item_type) = self.definition.item_type {
@@ -480,6 +498,19 @@ impl GatherQueryBuilder {
         } else {
             query.and_where(col.is_in(self.stage_ids.clone()));
         }
+    }
+
+    /// The kind predicate of an item gather: content only, or the gather's
+    /// own `kinds`. Literal SQL, never bound, so a generic plan can still
+    /// prove a partial index on `kind`. Only kind names of a safe shape reach the text, never
+    /// anything else. A gather over another table ignores it.
+    fn add_kind_filter(&self, query: &mut SelectStatement) {
+        if !self.is_item_table() {
+            return;
+        }
+        query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
+            &self.definition.kinds,
+        )));
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
@@ -824,10 +855,10 @@ impl GatherQueryBuilder {
         })
     }
 
-    /// The id the viewer's private rows are matched against; the nil uuid
+    /// The account the viewer's private rows are matched against; `None`
     /// (matching nothing) for an anonymous or absent viewer.
-    fn viewer_id(&self) -> Uuid {
-        self.viewer.as_ref().map_or(Uuid::nil(), |v| v.id)
+    fn viewer_id(&self) -> Option<Uuid> {
+        self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
     /// The registered row scope and the `conditions` of `rel`, as predicates
@@ -2435,7 +2466,7 @@ mod tests {
             "SELECT \"item\".* FROM \"item\" WHERE \
              (COALESCE(item.fields->'city'->>'value', item.fields->>'city')) = 'Barga' \
              AND \"item\".\"status\" = 1 AND \"item\".\"stage_id\" = \
-             '0193a5a0-0000-7000-8000-000000000001' AND \"item\".\"type\" = 'blog' \
+             '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) AND \"item\".\"type\" = 'blog' \
              ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 10 OFFSET 0"
         );
     }
@@ -2505,7 +2536,7 @@ mod tests {
         assert_eq!(
             sql,
             "SELECT COUNT(*) FROM \"item\" WHERE \"item\".\"status\" = 1 \
-             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
+             AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' AND (item.kind = 0) \
              AND \"item\".\"type\" = 'blog'"
         );
     }

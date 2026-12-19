@@ -662,3 +662,144 @@ shows it (`groups::stage_item_url`). The item page reads `?stage=` through
 version it names whatever stage the session reads, and Live to anyone
 without `use stages`. A URL alias or menu link entry links to its path only:
 how they are kept in a stage is a later change.
+
+## 13. Editing in a stage: indicator, banner and notices (B431)
+
+Where an editor works is said on every surface they edit from, and nothing
+there decides anything: the review page of section 12 does.
+
+- **Indicator.** `render_admin_template` adds `admin_stage`
+  (`routes::stage_ui::admin_indicator`) for a holder of `use stages`: the
+  session's stage in words, a select of every stage with Live first, and a
+  plain form posting to `POST /admin/stage/select`, which checks the form's
+  CSRF token and `use stages`, then stores the stage as the JSON
+  `/admin/stage/switch` does (one shared function) and redirects to the page
+  it was posted from, its query included (a path on the site, else
+  `/admin`). Themed plugin admin pages carry it too. A publisher in a stage
+  also gets the review link with `StageService::stage_counts`: the entries
+  of the review's groups and the decisions its summary counts, and no link
+  where the review would be refused (a site's own host). One statement per
+  admin page for the stage list; the counts only in a stage, where they cost
+  a review of the stage on every admin page.
+- **Banner.** `inject_site_context_for` adds `stage_preview`
+  (`stage_ui::preview_banner`) for a signed in holder of `use stages` when
+  the page shows a stage that exists: the stage an item link names
+  (`?stage=`, passed as `stage_ui::PAGE_STAGE_KEY`), else the session's.
+  `base.html` renders it right after
+  `<body>`, outside every block, so a theme that overrides `page.html` or a
+  block keeps it. On Live it costs nothing: no stage in the session, no
+  statement.
+- **Status.** `StageService::item_stage_status(item_ids, viewer)` reads, in
+  one statement, every pending revision (`stage_item_revision`), deletion
+  record (`stage_deletion`) and new item of the logical items of a page of
+  ids, with the Live item's current revision and its author. For each stage
+  it builds the `PublishSnapshot` the publish would load for those rows and
+  asks `plan::detect_conflicts`, so the notices, the content list marker and
+  the review never disagree; `the_item_status_and_the_review_report_the_same_conflicts`
+  holds them to it. Each entry is keyed by its review entry key
+  (`revision:{id}`, `item:{id}`, `deletion:item:{id}`) and the kind of the
+  group that claims it, so a later kind reports through the same call. A
+  viewer without `use stages` reads "another stage".
+- **Notices.** The admin and front end edit forms show
+  `elements/stage-notices.html`: in a stage, Live changed after the stage's
+  change (who and when) and the other stages that change the item; on Live,
+  the stages that change it. A save placed in a stage adds "Saved in Spring
+  campaign. Not on Live until the stage is published.", naming the stage
+  the saved or created item is stored in, whatever the session works in.
+- **Content list.** A Stage column and a *Changed in stage* filter
+  (`changed_in`, the items a stage creates, revises or deletes) for a holder
+  of `use stages`, with *Needs a decision* on a row with a conflict: one
+  status statement for the page.
+
+## 14. Undoing a publish (B432)
+
+**The guarantee.** Anyone with `publish stages` can undo a completed publish
+in one step. For everything that publish touched, Live returns to its state
+before the publish; a Live edit made after the publish is never lost without
+an explicit Overwrite; and the undo is itself a publish, recorded and
+undoable. Nothing in it writes Live except `plan_publish` and its executor.
+
+- **What a publish keeps.** `run_publish_undoing` asks every review group
+  kind, inside the publish transaction and before the first write, what Live
+  holds of each entry it publishes (`GroupKind::snapshot_before`), and keeps
+  the answers in `stage_publish.undo` as `[{kind, key, before}]`
+  (`stage::undo::UndoEntry`). Items keep the Live revision a pending revision
+  replaced (revisions are kept, so no copy) and the revision a new item was
+  published at; URL aliases and menu links moved to Live keep their ids; a
+  deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
+  its `stage_published_revision` rows, its translations, the Live alias
+  and menu link rows its delete took (not those the stage deleted itself,
+  which are entries of their own), and the items whose references name it.
+  A URL alias or menu link the publish made keeps the version of its row
+  (`md5` of the row less its stage and times). A later group kind adds its own pair
+  of functions; the record does not change. Records are kept until an
+  operator runs `trovato stage prune-publishes --older-than <days>`.
+- **The inverse is a stage.** `StageService::prepare_undo` (and
+  `undo_review`, with a resolution) makes a generated stage, "Undo: <stage
+  label>, <publish time>", once per publish (`stage_publish.undo_stage_id`),
+  and each kind puts its entries' inverse on it (`GroupKind::restore`) in one
+  transaction: a pending revision of the same item carrying the old
+  revision's values, based on the revision the publish made current; a
+  deletion record of each item, alias or menu link the publish created; and
+  each deleted row inserted on the stage with its original id. A record
+  naming a kind this build does not have, or an entry its kind kept nothing
+  for, is refused with a sentence before anything is written. The review of
+  that stage is the ordinary review: a Live save since the publish is a
+  `live_modified` conflict, Skip by default. A link whose parent is restored
+  after it is put under that parent once the parent is back. The stage is
+  built with a digest of what it holds (`stage_publish.undo_stage_digest`);
+  until its undo, a direct publish of it and a discard from it are refused,
+  and the undo is refused when the digest no longer matches.
+- **Plan additions.** An undo deletes an item its publish created only
+  while Live still has the revision the publish left current: a
+  `Deletion::Item` may carry `base` (`stage_deletion.base_revision_id`), and
+  `plan::item_live_modified` then decides by revision ids, as it does for a
+  pending revision, instead of by time, so a Live edit in the same second as
+  the publish is still a conflict. A based item deletion is also a conflict
+  when its cascade would take a Live alias or menu link the stage does not
+  delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
+  may carry `base` too (`stage_deletion.base_version`), with the current
+  versions in `LiveState::rows`: a row whose version differs is a
+  `live_modified` conflict of its own, and Skip keeps it. Without a base a
+  deletion is decided as before, and serializes as before. The properties
+  `every_live_modified_item_has_a_cause`, `every_live_modified_row_has_a_cause`
+  and `a_changed_row_goes_only_by_an_overwrite`, with the existing conflict
+  property, cover them. No new step kind: a deleted row comes back by being on the
+  stage with its id, and `MoveItem`, `MoveAlias` and `MoveMenuLink` publish
+  it.
+- **One step when clean.** `StageService::undo(publish_id, user,
+  resolution, fingerprint)` publishes the generated stage through the same
+  `run_publish` path as `publish_reviewed`, checking the fingerprint, and in
+  the same transaction records `undoes` on the new record and `undone_by` on
+  the original (a second undo finds it set and is refused). The generated
+  stage is deleted when it published whole; with a conflict skipped it stays,
+  holding what did not go.
+- **Surfaces.** The result page and the stage's recent publishes offer
+  *Undo this publish*, which opens
+  `/admin/content/stages/{stage}/publishes/{id}/undo`: what goes back in
+  sentences (`undo::UndoCounts::sentence`) and what cannot come back (an
+  item the publish changed that Live deleted since, `undo_gaps`), and one
+  button. Showing it changes nothing: the button prepares the undo and
+  carries it out when its review asks nothing, and otherwise comes back to
+  the page, which then asks each conflict as the review page asks it. The CLI is `trovato stage undo
+  <publish-id> [--review] [--fingerprint <hex>] [--overwrite <entity>]...`,
+  the JSON API `GET /api/v1/stage-publishes/{id}/undo-review` and `POST
+  /api/v1/stage-publishes/{id}/undo`, adapters over the tools
+  `undo_stage_publish_review` and `undo_stage_publish` (the second with
+  `review: true` for MCP's review mode). The read tool, the `GET` and the
+  write tool's description never prepare: before the undo is prepared they
+  answer `prepared: false` with what goes back and no review.
+- **Retention and erasure.** A revision the retention policy removed is
+  not restored with its item. Erasing an account (`user_erasure`) scrubs
+  the records: an item of that account a publish deleted no longer comes
+  back (its entry keeps only that it is gone), and the account's other
+  revisions kept there take the erasure's replacement author.
+- **Limits.** Undoing one item of a publish is the per item compare and a
+  manual revert. A menu link deleted by a publish comes back, but the
+  children it handed to its own parent when it went stay where they were
+  moved: putting them back would edit a Live menu link the publish did not
+  stage. Comments deleted with an item do not come back, for the same
+  reason. An item the publish changed that Live deleted since cannot get
+  its earlier version back; the confirm page, the review tool and the CLI
+  name it, and the rest of the undo goes ahead.
+

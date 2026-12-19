@@ -99,6 +99,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/admin/appearance/preview",
+        "theme preview: keeps unsaved settings in the session alone, changes no site data",
+    ),
+    (
+        "POST",
         "/user/register",
         "sign up by a visitor: no principal exists yet; the account is made by the registration flow",
     ),
@@ -196,6 +201,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
         "POST",
         "/admin/stage/switch",
         "session plumbing: which stage this session views, not site data",
+    ),
+    (
+        "POST",
+        "/admin/stage/select",
+        "session plumbing: the stage indicator's form for which stage this session works in, not site data",
     ),
     (
         "POST",

@@ -220,6 +220,11 @@ pub struct AiCaller {
     /// Whether the call runs off the request path, which selects the
     /// background timeout.
     pub background: bool,
+    /// The AI profile surface this call speaks for (`chatbot`, `assistant`,
+    /// `assistant:<scope>`), set by the kernel features that send a profile
+    /// guided system message. Such a call's usage row also records the hash
+    /// of the system message it sent.
+    pub profile_surface: Option<String>,
 }
 
 /// Origin names used by kernel AI calls and their feature switches.
@@ -293,24 +298,38 @@ impl AiCaller {
         }
     }
 
-    /// A plugin serving a user, whose name cannot select a kernel feature.
-    pub fn plugin_user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
-        let mut caller = Self::user(user_id, source);
+    /// A plugin serving whoever `user` is, whose name cannot select a kernel
+    /// feature: [`Self::for_context`], or [`Self::plugin_background`] for the
+    /// `system` account.
+    pub fn plugin_for(user: &crate::tap::UserContext, plugin: impl Into<String>) -> Self {
+        if user.is_background() {
+            return Self::plugin_background(plugin);
+        }
+        let mut caller = Self::for_context(user, plugin);
         caller.plugin_source = true;
         caller
     }
 
-    /// A call made for a person; the nil id (the anonymous user) is anonymous.
+    /// A call made for whoever `user` is, decided by who is acting and never
+    /// by an id: a person is held to their own budget, the anonymous visitor
+    /// to the shared anonymous cap, and the `system` account's work is the
+    /// kernel's own, off the request path.
+    pub fn for_context(user: &crate::tap::UserContext, source: impl Into<String>) -> Self {
+        match user.actor() {
+            crate::tap::Actor::User(id) => Self::user(id, source),
+            crate::tap::Actor::Anonymous => Self::anonymous(source),
+            crate::tap::Actor::System(_) => Self::kernel(source, true),
+        }
+    }
+
+    /// A call made for the signed in person `user_id`.
     pub fn user(user_id: uuid::Uuid, source: impl Into<String>) -> Self {
         Self {
             plugin_source: false,
             source: source.into(),
-            principal: if user_id.is_nil() {
-                AiPrincipal::Anonymous
-            } else {
-                AiPrincipal::User(user_id)
-            },
+            principal: AiPrincipal::User(user_id),
             background: false,
+            profile_surface: None,
         }
     }
 
@@ -321,6 +340,7 @@ impl AiCaller {
             source: source.into(),
             principal: AiPrincipal::Anonymous,
             background: false,
+            profile_surface: None,
         }
     }
 
@@ -331,6 +351,7 @@ impl AiCaller {
             source: plugin.into(),
             principal: AiPrincipal::Plugin,
             background: true,
+            profile_surface: None,
         }
     }
 
@@ -341,7 +362,14 @@ impl AiCaller {
             source: source.into(),
             principal: AiPrincipal::Kernel,
             background,
+            profile_surface: None,
         }
+    }
+
+    /// The same caller, speaking for the AI profile surface `surface`.
+    pub fn for_profile_surface(mut self, surface: impl Into<String>) -> Self {
+        self.profile_surface = Some(surface.into());
+        self
     }
 
     /// The same caller, off the request path.
@@ -350,13 +378,14 @@ impl AiCaller {
         self
     }
 
-    /// The user id the usage log records: the person's, the nil id for an
+    /// The user id the usage log records: the person's,
+    /// [`crate::services::ai_token_budget::ANONYMOUS_USAGE_KEY`] for an
     /// anonymous visitor (so the site-level anonymous cap can meter it), and
     /// none for a plugin's background call or the kernel's own work.
     pub fn user_id(&self) -> Option<uuid::Uuid> {
         match self.principal {
             AiPrincipal::User(id) => Some(id),
-            AiPrincipal::Anonymous => Some(uuid::Uuid::nil()),
+            AiPrincipal::Anonymous => Some(crate::services::ai_token_budget::ANONYMOUS_USAGE_KEY),
             AiPrincipal::Plugin | AiPrincipal::Kernel => None,
         }
     }
@@ -523,6 +552,20 @@ async fn check_status(
     })
 }
 
+/// The `(prompt_hash, profile_surface)` a call records: the SHA 256 of the
+/// system message `request` carries, as lowercase hex, and the surface the
+/// caller speaks for. `None` for a caller with no profile surface: the prompt
+/// of a plugin or a background job is not traced.
+fn prompt_trace(caller: &AiCaller, request: &ChatRequest) -> Option<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let surface = caller.profile_surface.clone()?;
+    let system = request.messages.iter().find_map(|message| match message {
+        ChatMessage::System(text) => Some(text),
+        _ => None,
+    })?;
+    Some((hex::encode(Sha256::digest(system.as_bytes())), surface))
+}
+
 /// A `usage` count from an OpenAI-compatible response, zero when absent.
 fn usage_u32(json: &serde_json::Value, key: &str) -> u32 {
     json["usage"][key]
@@ -545,6 +588,7 @@ async fn record_call(
     served_model: &str,
     (prompt_tokens, completion_tokens, total_tokens): (u32, u32, u32),
     latency_ms: u64,
+    trace: Option<(String, String)>,
 ) -> Option<f64> {
     let clamp = |n: u32| n.min(i32::MAX as u32) as i32;
     let cost_estimate = budgets
@@ -567,7 +611,7 @@ async fn record_call(
         latency_ms: latency_ms.min(i64::MAX as u64) as i64,
         cost_estimate,
     };
-    if let Err(e) = budgets.record_usage(db, entry).await {
+    if let Err(e) = budgets.record_usage_traced(db, entry, trace).await {
         tracing::warn!(
             error = %e,
             source = %caller.source,
@@ -1405,12 +1449,20 @@ impl AiProviderService {
         let provider = resolved.config.id.as_str();
         let checks: Vec<(&str, Result<BudgetVerdict>)> = match caller.principal {
             AiPrincipal::Kernel => return Ok(()),
-            AiPrincipal::User(_) | AiPrincipal::Anonymous => {
-                let user = caller.user_id().unwrap_or_else(uuid::Uuid::nil);
+            AiPrincipal::User(user) => {
                 vec![(
                     "token",
                     self.budgets
                         .check_budget(&self.db, user, provider)
+                        .await
+                        .map(|r| (r.allowed, r.action, r.used as f64, r.limit as f64)),
+                )]
+            }
+            AiPrincipal::Anonymous => {
+                vec![(
+                    "token",
+                    self.budgets
+                        .check_anonymous_budget(&self.db, provider)
                         .await
                         .map(|r| (r.allowed, r.action, r.used as f64, r.limit as f64)),
                 )]
@@ -1484,6 +1536,7 @@ impl AiProviderService {
         served_model: &str,
         (prompt_tokens, completion_tokens, total_tokens): (u32, u32, u32),
         latency_ms: u64,
+        trace: Option<(String, String)>,
     ) -> Option<f64> {
         record_call(
             &self.budgets,
@@ -1495,6 +1548,7 @@ impl AiProviderService {
             served_model,
             (prompt_tokens, completion_tokens, total_tokens),
             latency_ms,
+            trace,
         )
         .await
     }
@@ -1562,6 +1616,7 @@ impl AiProviderService {
                 &completion.model,
                 completion.usage,
                 completion.latency_ms,
+                prompt_trace(caller, request),
             )
             .await;
         Ok(completion)
@@ -1632,6 +1687,7 @@ impl AiProviderService {
         let switch = self.switch.clone();
         let budgets = self.budgets.clone();
         let db = self.db.clone();
+        let trace = prompt_trace(caller, request);
         let caller = caller.clone();
         let provider_id = resolved.config.id.clone();
         let model = resolved.model.clone();
@@ -1663,6 +1719,7 @@ impl AiProviderService {
                         &model,
                         (*prompt_tokens, *completion_tokens, *total_tokens),
                         started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                        trace.clone(),
                     )
                     .await;
                 }
@@ -1812,6 +1869,7 @@ impl AiProviderService {
                 &result.served_model,
                 (result.prompt_tokens, 0, result.total_tokens),
                 result.latency_ms,
+                None,
             )
             .await;
         Ok(result)
@@ -2246,11 +2304,46 @@ mod tests {
     }
 
     #[test]
+    fn the_caller_is_chosen_by_who_is_acting_never_by_an_id() {
+        use crate::tap::UserContext;
+        let anonymous = UserContext::anonymous();
+        assert_eq!(
+            AiCaller::for_context(&anonymous, "x").principal,
+            AiPrincipal::Anonymous
+        );
+        let id = uuid::Uuid::now_v7();
+        let person = UserContext::authenticated(id, Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&person, "x").principal,
+            AiPrincipal::User(id)
+        );
+        // A person whose id is the nil UUID is still a person.
+        let nil_person = UserContext::authenticated(uuid::Uuid::nil(), Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&nil_person, "x").principal,
+            AiPrincipal::User(uuid::Uuid::nil())
+        );
+        let system = UserContext::system(id, Vec::new());
+        assert_eq!(
+            AiCaller::for_context(&system, "x").principal,
+            AiPrincipal::Kernel
+        );
+        assert_eq!(
+            AiCaller::plugin_for(&system, "p").principal,
+            AiPrincipal::Plugin
+        );
+        assert_eq!(
+            AiCaller::plugin_for(&anonymous, "p").principal,
+            AiPrincipal::Anonymous
+        );
+    }
+
+    #[test]
     fn every_ai_origin_and_operation_selects_one_feature() {
         use crate::services::ai_switch::AiFeature;
         for origin in KernelAiSource::ALL {
             let (label, feature) = origin.entry();
-            let caller = AiCaller::user(uuid::Uuid::nil(), label);
+            let caller = AiCaller::user(uuid::Uuid::now_v7(), label);
             for op in AiOperationType::ALL {
                 let expected = match op {
                     AiOperationType::Chat => match origin {
@@ -2273,7 +2366,7 @@ mod tests {
             }
             assert_eq!(caller.feature(AiOperationType::Chat), feature);
             for plugin in [
-                AiCaller::plugin_user(uuid::Uuid::nil(), label),
+                AiCaller::plugin_for(&crate::tap::UserContext::anonymous(), label),
                 AiCaller::plugin_background(label),
             ] {
                 assert_eq!(plugin.feature(AiOperationType::Chat), AiFeature::Generation);
@@ -2326,7 +2419,12 @@ mod tests {
         };
         let mut seen = 0;
         for text in &sources {
-            for (constructor, position) in [("user", 1), ("anonymous", 0), ("kernel", 0)] {
+            for (constructor, position) in [
+                ("user", 1),
+                ("for_context", 1),
+                ("anonymous", 0),
+                ("kernel", 0),
+            ] {
                 let call = format!("AiCaller::{constructor}(");
                 for (at, _) in text.match_indices(&call) {
                     let rest = &text[at + call.len()..];
@@ -2355,7 +2453,9 @@ mod tests {
                 }
             }
         }
-        assert!(seen >= 8, "found only {seen} kernel caller constructions");
+        // The scan finds every construction: seven today (the search route's
+        // person and anonymous constructors are one `for_context` call).
+        assert!(seen >= 7, "found only {seen} kernel caller constructions");
     }
 
     #[test]

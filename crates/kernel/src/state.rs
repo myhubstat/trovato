@@ -237,6 +237,12 @@ struct AppStateInner {
     /// is served at once (B161); before, the set was frozen at startup.
     languages: parking_lot::RwLock<Arc<LanguageSet>>,
 
+    /// Held through a whole [`AppState::reload_languages`], so two reloads
+    /// never interleave: without it a reload that read the table before a
+    /// language was added could store its stale set after the reload that
+    /// saw the addition, and the new prefix would be a 404.
+    languages_reload: tokio::sync::Mutex<()>,
+
     /// User service for user CRUD with tap integration and caching.
     users: Arc<services::user::UserService>,
 
@@ -371,6 +377,28 @@ struct AppStateInner {
 /// (`middleware::tenant::TenantDirectory::spawn_refresh`).
 const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The rate limits as a server enforces them: each bucket's default, then
+/// `TROVATO_RATE_LIMIT_<BUCKET>` or the `rate_limit.<bucket>` setting,
+/// environment first, and the per-role counts the same way. What
+/// [`AppState`] reads once at start, and `trovato site limits --report`
+/// shows as the install wide budgets. A stored setting that cannot be read
+/// leaves the compiled default.
+pub async fn rate_limit_config_from(db: &PgPool) -> RateLimitConfig {
+    let mut rate_limit_config = RateLimitConfig::default();
+    let stored_limits = load_rate_limit_overrides(db).await;
+    rate_limit_config.apply_overrides(&|key| std::env::var(key).ok(), &|key| {
+        stored_limits
+            .iter()
+            .find(|(stored, _)| stored == key)
+            .map(|(_, value)| value.clone())
+    });
+    let env_limits: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("TROVATO_RATE_LIMIT_"))
+        .collect();
+    rate_limit_config.apply_role_overrides(&env_limits, &stored_limits);
+    rate_limit_config
+}
+
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
 /// for the default tenant, as `(key, value)` pairs.
@@ -469,18 +497,7 @@ impl AppState {
         // Per-role counts (`TROVATO_RATE_LIMIT_<BUCKET>__<ROLE>`,
         // `rate_limit.<bucket>.<role>`) are read in the same pass, with the same
         // precedence.
-        let mut rate_limit_config = RateLimitConfig::default();
-        let stored_limits = load_rate_limit_overrides(&db).await;
-        rate_limit_config.apply_overrides(&|key| std::env::var(key).ok(), &|key| {
-            stored_limits
-                .iter()
-                .find(|(stored, _)| stored == key)
-                .map(|(_, value)| value.clone())
-        });
-        let env_limits: Vec<(String, String)> = std::env::vars()
-            .filter(|(key, _)| key.starts_with("TROVATO_RATE_LIMIT_"))
-            .collect();
-        rate_limit_config.apply_role_overrides(&env_limits, &stored_limits);
+        let rate_limit_config = rate_limit_config_from(&db).await;
         // Uploaded files are static assets too, and `FILES_URL` decides where
         // they are served from, so the bucket has to follow it rather than assume
         // the default.
@@ -877,6 +894,35 @@ impl AppState {
             config.geocode_cache_days,
         ));
 
+        // The file scan service (`file.scan` slot, `SLOT_FILE_SCAN`), given to the
+        // file service built earlier so every store passes through it.
+        let scan_providers: Vec<services::file_scan::ScanProvider> = config
+            .slots
+            .providers(crate::slots::FILE_SCAN)
+            .iter()
+            .map(|p| services::file_scan::ScanProvider {
+                provider: p.clone(),
+                input: match p {
+                    crate::slots::Provider::Plugin(name) => {
+                        services::file_scan::ScanInput::from_manifest(
+                            enabled_discovered
+                                .get(name)
+                                .and_then(|(info, _)| info.slots.input.get(crate::slots::FILE_SCAN))
+                                .map(String::as_str),
+                        )
+                    }
+                    crate::slots::Provider::Builtin => services::file_scan::ScanInput::Hash,
+                },
+            })
+            .collect();
+        files.set_scanner(Arc::new(services::file_scan::FileScanService::new(
+            db.clone(),
+            scan_providers,
+            tap_dispatcher.clone(),
+            slot_services.clone(),
+            config.file_scan,
+        )));
+
         use crate::tap::{RequestServices, RequestState, UserContext};
 
         // Dispatch tap_install for enabled plugins that haven't had it called yet.
@@ -886,10 +932,18 @@ impl AppState {
         //
         // Runs in a background task so the HTTP server starts immediately rather
         // than blocking for up to 150 s per plugin.
-        let pending = if writes {
+        //
+        // Only plugins this server loaded: another server, or a plugin
+        // enabled after this one read the statuses, is not ours to install.
+        // Claiming it would spend its tap_install on a server that has no
+        // handler for it and run its first tap_enable from here.
+        let pending: Vec<String> = if writes {
             plugin_status::get_pending_tap_install(&db)
                 .await
                 .context("failed to query pending tap_install")?
+                .into_iter()
+                .filter(|name| plugin_runtime.get_plugin(name).is_some())
+                .collect()
         } else {
             Vec::new()
         };
@@ -901,9 +955,15 @@ impl AppState {
         let mut tap_install_items: Option<
             tokio::sync::oneshot::Sender<(Arc<ItemService>, Arc<GatherService>)>,
         > = None;
+        // The plugins whose tap_install this server claimed: their first
+        // tap_enable follows, through `plugin::lifecycle` once the state is
+        // built (per site, and stopping the plugin if it fails).
+        let mut first_enables: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
         if !pending.is_empty() {
             let (items_tx, items_rx) = tokio::sync::oneshot::channel();
             tap_install_items = Some(items_tx);
+            let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+            first_enables = Some(claimed_rx);
             let tap_install_db = db.clone();
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
@@ -925,11 +985,12 @@ impl AppState {
                     );
                     return;
                 };
+                let mut claimed = Vec::new();
                 for plugin_name in &pending {
                     // Claim before dispatching: with several servers starting
                     // together, only the one whose claim lands runs it.
                     match plugin_status::claim_tap_install(&tap_install_db, plugin_name).await {
-                        Ok(true) => {}
+                        Ok(true) => claimed.push(plugin_name.clone()),
                         Ok(false) => {
                             info!(plugin = %plugin_name, "tap_install already claimed by another server");
                             continue;
@@ -960,7 +1021,7 @@ impl AppState {
                     install_services.set_item_service(&items);
                     install_services.set_gather_service(&gather);
                     let install_state =
-                        RequestState::new(UserContext::anonymous(), install_services);
+                        RequestState::new(UserContext::anonymous(), install_services.clone());
                     // The claim stands whatever happens; to retry, set
                     // tap_install_called = FALSE in plugin_status and restart.
                     match tap_install_dispatcher
@@ -983,6 +1044,7 @@ impl AppState {
                         }
                     }
                 }
+                let _ = claimed_tx.send(claimed);
             });
         }
 
@@ -1457,6 +1519,9 @@ impl AppState {
         tap_services.set_gather_service(&gather);
         tap_services.set_group_service(&groups);
         tap_services.set_geo_service(&geo);
+        // The category tag taps go through this process's dispatcher from
+        // here on (`gather::term_taps`): the tag models hold no state.
+        crate::gather::term_taps::connect(tap_dispatcher.clone(), tap_services.clone());
 
         // The document conversion service, for the `doc-convert` host interface.
         // Cron holds the strong reference, as the services hold it weakly.
@@ -1571,7 +1636,7 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
-        let redirect_cache = Arc::new(services::redirect::RedirectCache::new());
+        let redirect_cache = Arc::new(services::redirect::RedirectCache::installed());
         let redirects = Arc::new(services::redirect::RedirectService::new(
             db.clone(),
             audit_trail.clone(),
@@ -1905,6 +1970,7 @@ impl AppState {
                 batch_executor,
                 stage,
                 languages: parking_lot::RwLock::new(language_set),
+                languages_reload: tokio::sync::Mutex::new(()),
                 users,
                 roles,
                 tiles,
@@ -1976,6 +2042,7 @@ impl AppState {
             state.runtime().tenant_resolution,
             crate::middleware::TenantResolution::Host
         ) {
+            tenant_domains.set_env_share(state.runtime().site_cache_share);
             if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
                 warn!(
                     error = %e,
@@ -1987,6 +2054,12 @@ impl AppState {
             tenant_domains
                 .clone()
                 .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+            // The limit event counts go to Redis once a minute, off the
+            // request path (BG66c); the task ends with the state.
+            let alive = Arc::downgrade(&state.inner);
+            crate::services::limit_events::spawn_flush(state.redis().clone(), move || {
+                alive.strong_count() > 0
+            });
             // Which catalogue plugins each site runs (hosted tenancy part 10).
             // Without it a site would run every plugin, the ones it disabled
             // included, so a failed read stops the start.
@@ -2053,6 +2126,18 @@ impl AppState {
                 async move { state.clear_local_invalidation(invalidation).await }
             },
         );
+
+        if let Some(claimed) = first_enables {
+            let starting = state.clone();
+            tokio::spawn(async move {
+                let Ok(claimed) = claimed.await else {
+                    return;
+                };
+                for plugin in claimed {
+                    crate::plugin::lifecycle::enable_at_start(&starting, &plugin).await;
+                }
+            });
+        }
 
         Ok(state)
     }
@@ -2600,6 +2685,7 @@ impl AppState {
     /// next request: what a change on the languages page, here or on another
     /// server, does (`CacheKind::Languages`).
     pub async fn reload_languages(&self) -> Result<()> {
+        let _reload = self.inner.languages_reload.lock().await;
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;

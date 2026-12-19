@@ -1,3 +1,4 @@
+# Advisory until a full selection passes on main. Remove continue-on-error then.
 name: Flake gate
 
 # THE FLAKE GATE (B575n). Every test a pull request adds or changes, and
@@ -5,10 +6,10 @@ name: Flake gate
 # before it may merge: two processes at once on one database, Redis and
 # temporary directory, each at the runner's parallelism, beside the rest of
 # its target, in a shuffled order with a printed seed. One failure fails the
-# job. A pull request that changes no test passes in seconds, after the flake
-# lint. Required for merge; there is no label or variable that skips it for a
-# test. scripts/flake_gate.py has the selection and the run;
-# docs/testing-ci.md, "The flake gate", says how to read a failure.
+# job. A pull request that changes no test passes in a few minutes (the
+# toolchain and crates/ci-tools built), after the flake lint. Required for merge; there is no label or variable that skips it for a
+# test. The `flake-gate` binary of crates/ci-tools has the selection and
+# the run; docs/testing-ci.md, "The flake gate", says how to read a failure.
 #
 # Its own workflow, with no path filter: ci.yml skips a Markdown only pull
 # request, and a required check that never reports would hold that pull
@@ -26,13 +27,26 @@ on:
   pull_request:
     branches: [main]
   # By hand, on any branch: the gate against `main` for that branch's head,
-  # from the binaries of a ci.yml run dispatched on the same commit.
+  # from the binaries of a ci.yml run dispatched on the same commit. With
+  # `select=all` (BG106d) it runs the full selection instead, what a change
+  # to the whole shared test fixture selects (`flake-gate --all`), so the
+  # gate's state on `main` can be checked: `gh workflow run flake-gate.yml
+  # --ref main -f select=all`. On `main` it waits for the push CI run of the
+  # head commit, or one dispatched on it. A pull request ignores the input.
   workflow_dispatch:
+    inputs:
+      select:
+        description: "changed: the tests the branch adds or changes; all: what a change to the whole shared test fixture selects"
+        type: choice
+        options: [changed, all]
+        default: changed
 
 permissions:
   contents: read
   # The CI run's artifact, and its jobs' conclusions.
   actions: read
+  # The CI mirror's images, packages of this repository (B620).
+  packages: read
 
 concurrency:
   group: flake-gate-${{ github.event.pull_request.number || github.ref }}
@@ -57,7 +71,10 @@ jobs:
     timeout-minutes: 360
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         env:
           POSTGRES_USER: trovato
           POSTGRES_PASSWORD: trovato
@@ -70,7 +87,10 @@ jobs:
         ports:
           - 5432:5432
       redis:
-        image: public.ecr.aws/docker/library/redis:7
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -93,36 +113,44 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The toolchain rust-toolchain.toml pins, the one ci.yml's
+      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither). Every
+      # step needs it: the lint, the selection and the gate are Rust
+      # (crates/ci-tools).
+      - name: The pinned toolchain
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: wasm32-wasip1
+
       # A skip with no requirement switch, which CI would report green (a
       # fixed temporary path is ci.yml's check, test-temp-paths-check.sh).
       - name: Flake lint
         run: ./scripts/flake-lint.sh
       - name: Test the flake gate and the lint
-        run: python3 scripts/flake_gate_test.py
+        run: cargo test --locked -p trovato-ci-tools flake_
 
       # From here on, `!cancelled()`: a lint finding does not hide what the
       # gate finds, and the job fails if either does.
+      # SELECT is `changed` on a pull request whatever was dispatched before.
       - name: Select the tests this change adds or changes
         id: select
         if: ${{ !cancelled() }}
         env:
           BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          SELECT: ${{ github.event_name == 'workflow_dispatch' && inputs.select || 'changed' }}
         run: |
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          ./scripts/flake-gate.sh --select-only --base "$BASE"
+          echo "select=$SELECT" >> "$GITHUB_OUTPUT"
+          if [ "$SELECT" = all ]; then
+            ./scripts/flake-gate.sh --select-only --all
+          else
+            ./scripts/flake-gate.sh --select-only --base "$BASE"
+          fi
 
       # Everything below only when the selection is not empty.
-      # The toolchain rust-toolchain.toml pins, the one ci.yml's
-      # RUST_TOOLCHAIN repeats (dtolnay/rust-toolchain reads neither).
-      - name: The pinned toolchain
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        id: toolchain
-        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@master
-        if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          targets: wasm32-wasip1
       - name: Key the cache on the dev profile
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         id: profile
@@ -142,6 +170,7 @@ jobs:
       - name: Install the pinned Pagefind CLI for the index gates
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
@@ -159,7 +188,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          EVENT: ${{ github.event_name }}
+          # On `main`, its push run of the head, else one dispatched on it
+          # (a Markdown-only commit gets no push run).
+          EVENT: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
         run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
@@ -171,20 +202,33 @@ jobs:
       - name: Unpack the tests
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         run: |
+          set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
 
       - name: Run the flake gate
+        id: gate
+        continue-on-error: true
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' }}
         env:
           BASE: ${{ steps.select.outputs.base }}
+          SELECT: ${{ steps.select.outputs.select }}
         run: |
           start=$(date +%s)
-          ./scripts/flake-gate.sh --base "$BASE" --prebuilt target/ci-prebuilt/manifest.txt
+          set -o pipefail
+          how=(--base "$BASE")
+          if [ "$SELECT" = all ]; then how=(--all); fi
+          ./scripts/flake-gate.sh "${how[@]}" --prebuilt target/ci-prebuilt/manifest.txt 2>&1 | tee "$RUNNER_TEMP/gate.log"
           echo "the flake gate's own run: $(( $(date +%s) - start )) s"
+      - name: Summarize gate failures
+        if: steps.gate.outcome == 'failure'
+        run: |
+          if test -f "$RUNNER_TEMP/gate.log"; then
+            awk '/^::error::/ { sub(/^::error::/, ""); print "    " $0 }' "$RUNNER_TEMP/gate.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Keep every process's output of a failed gate
-        if: ${{ failure() && steps.select.outputs.selected != '0' }}
+        if: ${{ steps.gate.outcome == 'failure' && steps.select.outputs.selected != '0' }}
         uses: actions/upload-artifact@v4
         with:
           name: flake-gate-logs

@@ -478,7 +478,7 @@ fn one_call_on_each_path_records_its_real_usage() {
                 "tap_cron",
                 "{}",
                 "test_ai_background",
-                RequestState::new(UserContext::background(), services),
+                RequestState::new(UserContext::system_unloaded(), services),
             )
             .await
             .unwrap();
@@ -632,9 +632,7 @@ fn anonymous_search_is_held_to_a_site_level_cap() {
         let mut budget = BudgetConfig::default();
         budget.defaults.insert(
             PROVIDER.to_string(),
-            [("anonymous user".to_string(), 50u64)]
-                .into_iter()
-                .collect(),
+            [("anonymous".to_string(), 50u64)].into_iter().collect(),
         );
         let restore = configure(app, &base_url, SearchSettings::default(), Some(budget)).await;
         spend(app, Some(ANONYMOUS), "kernel_search", 60).await;

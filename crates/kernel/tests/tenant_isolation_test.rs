@@ -337,7 +337,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
 }
 
 async fn text_of(response: axum::response::Response) -> String {
-    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+    let bytes = to_bytes(response.into_body(), common::GRID_BODY_CAP)
         .await
         .expect("read body");
     String::from_utf8_lossy(&bytes).into_owned()
@@ -6382,9 +6382,9 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
         role(
             "visitor",
             RoleScope::Outsider,
-            &["anonymous user", "authenticated user"],
+            &["anonymous", "authenticated"],
         ),
-        role("member", RoleScope::Insider, &["authenticated user"]),
+        role("member", RoleScope::Insider, &["authenticated"]),
     ];
     t
 }
@@ -6653,7 +6653,7 @@ fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
             serde_json::from_value(json!({ "items_per_page": 50 })).expect("display");
         let viewer = plain_user(app).await;
         let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let ctx = trovato_kernel::gather::QueryContext {
             current_user_id: Some(outsider.id),
             viewer: Some(outsider.clone()),
@@ -6734,7 +6734,7 @@ fn two_sites_owning_a_group_type_of_one_name_each_follow_their_own() {
 
         let viewer = plain_user(app).await;
         let outsider = UserContext::authenticated(viewer.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let decide = |tenant: Uuid, id: Uuid| {
             let outsider = outsider.clone();
             async move {
@@ -7009,7 +7009,7 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
         // The member's grants, filled on A first: B never answers from A's
         // entry, and B's are computed from B's groups alone.
         let member = UserContext::authenticated(reader.id, vec!["access content".into()])
-            .with_roles(vec!["authenticated user".into()]);
+            .with_roles(vec!["authenticated".into()]);
         let rules = app.state.items().group_rules();
         let grants = |tenant: Uuid| {
             let (member, name) = (member.clone(), name.clone());
@@ -7532,7 +7532,7 @@ fn a_site_assigns_only_its_own_roles_and_keeps_the_networks() {
 
         // A config import naming a site role's id moves nothing onto it.
         let author_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND local_name = $2")
+            sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = $2")
                 .bind(tenant_a)
                 .bind(site_roles::AUTHOR)
                 .fetch_one(&app.db)
@@ -7825,7 +7825,7 @@ fn membership_never_reveals_the_networks_accounts() {
         // even when A's owner role is given the permission behind the
         // service's back.
         let owner_role: Uuid = sqlx::query_scalar(
-            "SELECT id FROM roles WHERE tenant_id = $1 AND local_name = 'owner'",
+            "SELECT id FROM roles WHERE tenant_id = $1 AND machine_name = 'owner'",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
@@ -8633,7 +8633,7 @@ fn a_single_site_sees_only_the_networks_definitions() {
         ] {
             let held: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM role_permissions rp JOIN roles r ON r.id = rp.role_id \
-                 WHERE r.tenant_id = $1 AND r.local_name = 'owner' AND rp.permission = $2)",
+                 WHERE r.tenant_id = $1 AND r.machine_name = 'owner' AND rp.permission = $2)",
             )
             .bind(tenant)
             .bind(permission)
@@ -9690,14 +9690,16 @@ fn a_site_role_cannot_install_upgrade_or_remove_plugin_code() {
         .fetch_all(&app.db)
         .await
         .expect("read the catalogue again");
+        // The plugin list is an install page (BG102): on a site's host it is
+        // the not found page, whoever asks.
         assert_eq!(
             listing,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "a site owner listed the catalogue"
         );
         assert_eq!(
             toggled,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             "a site owner's network plugin switch"
         );
         assert_eq!(before, after, "a site owner changed the catalogue");
@@ -10024,6 +10026,13 @@ const NETWORK_WIDE_ROUTES: &[(&str, &str)] = &[
     (
         "/mail/webhook/mailgun",
         "the network's mail provider webhook",
+    ),
+    // The provider event intake (B484a): exempt from host resolution, served
+    // on the network host when one is set; the endpoint, not the host, names
+    // the site, and the answer is a status with no site data.
+    (
+        "/_in/{endpoint_id}",
+        "the network's provider event intake, exempt from host resolution",
     ),
 ];
 
@@ -10601,6 +10610,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/network/sites/{site}"),
     ("GET", "/admin/network/overview"),
     ("GET", "/admin/network/plugins"),
+    ("GET", "/admin/network/limits"),
     ("POST", "/admin/network/sites/{site}/domains"),
     ("POST", "/admin/network/sites/{site}/domains/primary"),
     ("POST", "/admin/network/sites/{site}/domains/remove"),
@@ -10610,8 +10620,12 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/network/sites/{site}/plugins/assign"),
     ("POST", "/admin/network/sites/{site}/plugins/unassign"),
     ("GET", "/_theme/bg4j-missing"),
+    ("GET", "/_theme/preview"),
+    ("GET", "/_theme/preview.css"),
     ("GET", "/admin"),
     ("GET", "/admin/appearance"),
+    ("GET", "/admin/appearance/customise"),
+    ("GET", "/admin/appearance/customise/accent"),
     ("GET", "/admin/appearance/overview"),
     ("GET", "/admin/appearance/stock/screenshot"),
     ("GET", "/admin/config"),
@@ -10668,6 +10682,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
         "GET",
         "/admin/content/stages/{none}/publishes/{none}/compare/{item}",
     ),
+    ("GET", "/admin/content/stages/{none}/publishes/{none}/undo"),
     ("GET", "/admin/content/{item}/clone"),
     ("POST", "/admin/content/{item}/clone"),
     ("GET", "/admin/content/{item}/translate"),
@@ -10737,6 +10752,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/search"),
     ("GET", "/admin/search/suggest"),
     ("GET", "/admin/stage/current"),
+    ("POST", "/admin/stage/select"),
     ("POST", "/admin/stage/switch"),
     ("GET", "/admin/structure"),
     ("GET", "/admin/structure/aliases"),
@@ -10830,6 +10846,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/api/v1/stages/{none}/discard"),
     ("POST", "/api/v1/stages/{none}/publish"),
     ("GET", "/api/v1/stages/{none}/review"),
+    ("GET", "/api/v1/stage-publishes/{none}/undo-review"),
+    ("POST", "/api/v1/stage-publishes/{none}/undo"),
     ("POST", "/api/v1/tag"),
     ("GET", "/api/v1/tokens"),
     ("DELETE", "/api/v1/tokens/{none}"),
@@ -10906,6 +10924,9 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     // reached. Asked by A's owner; with B's ids by the network
     // administrator too (`b_form_rows`).
     ("POST", "/admin/appearance"),
+    ("POST", "/admin/appearance/customise"),
+    ("POST", "/admin/appearance/preview"),
+    ("POST", "/admin/appearance/use"),
     ("POST", "/admin/config/formats/add"),
     ("POST", "/admin/config/formats/plain_text/delete"),
     ("POST", "/admin/config/formats/plain_text/edit"),
@@ -10976,6 +10997,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/content/stages/{none}/confirm"),
     ("POST", "/admin/content/stages/{none}/discard/item:{item}"),
     ("POST", "/admin/content/stages/{none}/publish"),
+    ("POST", "/admin/content/stages/{none}/publishes/{none}/undo"),
     ("POST", "/admin/structure/stages/add"),
     ("POST", "/admin/structure/stages/{none}/delete"),
     ("POST", "/admin/structure/stages/{none}/edit"),

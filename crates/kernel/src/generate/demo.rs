@@ -246,6 +246,7 @@ pub async fn seed(
     crate::models::ItemType::create(
         pool,
         crate::models::CreateItemType {
+            kind: "content".to_string(),
             type_name: ITEM_TYPE.to_string(),
             label: "Demo post".to_string(),
             description: Some("A post of the theme demo sites".to_string()),
@@ -362,6 +363,7 @@ pub async fn seed(
             .bind(tenant)
             .execute(pool)
             .await?;
+            crate::gather::term_taps::inserted_id(pool, tag).await;
             tags.insert(label.as_str(), tag);
         }
 
