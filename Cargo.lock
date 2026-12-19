@@ -6504,6 +6504,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_lifecycle_taps"
+version = "0.107.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_mail_slot_faulty"
 version = "0.107.0"
 dependencies = [
@@ -7218,6 +7227,7 @@ dependencies = [
 name = "trovato-doc-convert"
 version = "0.107.0"
 dependencies = [
+ "flate2",
  "html5ever",
  "lopdf",
  "png",
