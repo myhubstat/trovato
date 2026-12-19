@@ -937,6 +937,7 @@ mod tests {
             item_group_id: uuid::Uuid::now_v7(),
             retention_days: None,
             comment_mode: None,
+            kind: 0,
         }
     }
 
